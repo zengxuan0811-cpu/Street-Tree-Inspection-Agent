@@ -95,10 +95,17 @@ def weather_for(road, weather):
 
 def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
     checks, evidence = [], []
+    sources = defaultdict(list)
+
+    def add_evidence(source, detail, use):
+        evidence.append(detail)
+        sources[source].append((detail, use))
+
     score = 0
     if refs:
         issues = "、".join(dict.fromkeys(str(filings[ref].get("issue") or "倒折") for ref in refs))
-        evidence.append(f"历史倒折候选 {len(refs)} 条 · {issues} · {'、'.join(refs)}")
+        add_evidence("历史工单", f"历史倒折候选 {len(refs)} 条 · {issues} · {'、'.join(refs)}",
+                     "先找历史处置位置，按原记录异常核对树身、根盘或树冠。")
         if any(term in issues for term in ("倒伏", "倾斜", "根")):
             checks.append("先核对历史处置点附近的树身倾斜、根盘位移和树池地面开裂。")
         if any(term in issues for term in ("折", "枝", "冠", "断")):
@@ -107,7 +114,8 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
             checks.append("核对历史处置点，记录树干裂口、根颈和树冠的可见异常。")
         score += 21 + 9 * log1p(len(refs))
     if field and field["status"] in RECENT_STATES[1:]:
-        evidence.append(f"现场反馈 · {field['status']} · {field['time'][:16].replace('T', ' ')}")
+        add_evidence("现场回执", f"现场反馈 · {field['status']} · {field['time'][:16].replace('T', ' ')}",
+                     "先复核上次登记的点位及问题。")
         if field.get("note"):
             checks.insert(0, f"复核上次登记位置及问题：{field['note'][:180]}")
         else:
@@ -116,7 +124,8 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
     tree_count = number(road.get("tree_points")) or number(tree.get("树库树点数"))
     tall = number(tree.get("树高均值_m")) >= 15 or number(tree.get("大树占比")) >= 0.3
     if tree_count:
-        evidence.append(f"街景候选树点 {int(tree_count)} 处" + (" · 高大树线索" if tall else ""))
+        add_evidence("街景树点", f"街景候选树点 {int(tree_count)} 处" + (" · 高大树线索" if tall else ""),
+                     "定位候选树木，现场核实树位与树冠状况。")
         if tall:
             checks.append("在高大树候选区段核对实树，重点观察偏冠、主枝连接点和树冠下方通行空间。")
         else:
@@ -126,21 +135,21 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
         metres = number(road.get(f"{key}_m"), float("inf"))
         if metres <= buffer:
             name = road.get(key) or label
-            evidence.append(f"{label} {name} · 约 {round(metres)} m")
             target = {"school": "校门与接送等候区", "hospital": "门急诊出入口和救护车通道", "bus": "候车区、站亭和上下车点"}[key]
+            add_evidence("周边设施", f"{label} {name} · 约 {round(metres)} m", f"重点查看{target}一侧。")
             checks.append(f"重点查看{name}一侧，记录伸向{target}的枯枝、裂枝或倒伏影响范围。")
             score += points
     road_kind = road["road_class"] or "其他"
     if str(road.get("sidewalk") or "").startswith(("是", "有")) or number(road.get("sidewalk_m"), float("inf")) <= 25:
-        evidence.append("邻近人行道")
+        add_evidence("周边设施", "邻近人行道", "查看可能占用人行空间的部位。")
         checks.append("沿人行道侧观察悬枝、低枝和根盘隆起，标明可能占用的人行空间。")
         score += 4
     if road_kind in ("trunk", "primary", "secondary"):
-        evidence.append("主干通行道路")
+        add_evidence("周边设施", "主干通行道路", "记录可能受影响的车道和路侧。")
         checks.append("从可安全到达的一侧观察伸入车道的枝条，记录受影响车道和路侧位置。")
         score += 4
     if gust is not None:
-        evidence.append(f"预报阵风 {gust:.1f} m/s")
+        add_evidence("气象预报", f"预报阵风 {gust:.1f} m/s", "结合本轮大风时段安排复查。")
         score += min(25, gust * 0.65 + max(gust - 10, 0) * (0.25 + min(score, 50) / 120))
     score += WIND_LEVELS.get(level, 0)
     score += min(7, 5 * density.get(road_kind, 0))
@@ -148,7 +157,7 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
         checks.append("确认该段是否有行道树，沿可通行侧检查树干、树冠和根盘，登记可见异常。")
     minutes = min(45, ceil(7 + number(road.get("length_m")) / 145 + min(tree_count, 30) / 6 + len(checks) * 2))
     return {"id": road_id, "road": road, "score": round(min(score, 100), 1), "checks": checks,
-            "evidence": evidence, "filings": refs, "inspection": minutes, "gust": gust}
+            "evidence": evidence, "sources": dict(sources), "filings": refs, "inspection": minutes, "gust": gust}
 
 
 def rank_roads(roads, observed, density, filings, tree_features, feedback, weather, provided=None):

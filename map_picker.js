@@ -82,11 +82,18 @@ export default function ({ parentElement, data, setStateValue }) {
       }
       if (data.route?.length > 1) {
         leaflet.polyline(data.route.map(({ lat, lng }) => [lat, lng]), {
-          color: "#264f44", dashArray: "7 7", weight: 3, opacity: 0.86,
+          color: data.color || "#264f44", dashArray: "7 7", weight: 3, opacity: 0.86,
         }).addTo(feature);
       }
       for (const [index, stop] of (data.route ?? []).entries()) {
         const label = stop.label || `第 ${index} 站`;
+        if (data.numbered) {
+          if (index && stop.lat === data.route[0].lat && stop.lng === data.route[0].lng && label.startsWith("返回")) continue;
+          const icon = leaflet.divIcon({ className: "fengtai-route-pin", html: textLabel(index || "起"),
+            iconSize: [24, 24], iconAnchor: [12, 12] });
+          leaflet.marker([stop.lat, stop.lng], { icon, title: label }).bindTooltip(textLabel(label)).addTo(feature);
+          continue;
+        }
         leaflet.circleMarker([stop.lat, stop.lng], { radius: 7, color: "white", weight: 2, fillOpacity: 1,
           fillColor: index === 0 ? "#2c6153" : "#ac583d" }).bindTooltip(textLabel(label)).addTo(feature);
       }
