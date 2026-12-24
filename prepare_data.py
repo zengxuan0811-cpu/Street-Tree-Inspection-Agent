@@ -17,6 +17,12 @@ SEGMENT_COLUMNS = {
     "定位经度": "lng", "定位纬度": "lat", "GeoJSON几何": "geometry",
     "道路版本时间": "road_version", "道路及设施最晚版本时间": "latest_version",
     "通行限制": "access", "单行标记": "oneway",
+    "街景树点数": "tree_points", "全部参照备案号": "filing_refs",
+    "2023倒折线索号": "broken_2023", "2024倒折线索号": "broken_2024",
+    "最近学校": "school", "距学校(m)": "school_m",
+    "最近医院": "hospital", "距医院(m)": "hospital_m",
+    "最近公交站": "bus", "距公交站(m)": "bus_m",
+    "是否邻近人行道": "sidewalk", "距独立人行道(m)": "sidewalk_m",
 }
 WARNING_COLUMNS = {
     "预警ID": "id", "类型": "kind", "级别": "level", "发布时间": "issued_at",
@@ -58,7 +64,10 @@ def prepare(master_path, ranking_path):
     try:
         segments = project_sheet(workbook["路段主表"], "路段ID", SEGMENT_COLUMNS)
         warnings = project_sheet(workbook["预警库"], "预警ID", WARNING_COLUMNS)
-        filings = project_sheet(workbook["备案索引"], "备案号", {"首次公开时间": "published_at"})
+        filings = project_sheet(workbook["备案索引"], "备案号", {
+            "首次公开时间": "published_at", "事件类别": "kind", "具体问题": "issue",
+            "处置地点": "location", "原表链接": "reference", "天气描述": "weather",
+        })
     finally:
         workbook.close()
     with ranking_path.open(encoding="utf-8-sig", newline="") as source:

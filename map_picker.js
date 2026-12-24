@@ -1,72 +1,120 @@
 let roadData;
 
-export default function ({ parentElement, data, setTriggerValue }) {
-  const mapElement = parentElement.querySelector(".fengtai-departure-map");
+function textLabel(value) {
+  const label = document.createElement("span");
+  label.textContent = value;
+  return label;
+}
+
+function localRoads() {
+  if (!roadData) {
+    const page = new URL(window.location.href);
+    const cloud = page.pathname.startsWith("/~/+/");
+    const paths = cloud
+      ? ["/~/+/app/static/local_roads.geojson", "/app/static/local_roads.geojson"]
+      : [new URL("app/static/local_roads.geojson", document.baseURI).href, "/app/static/local_roads.geojson"];
+    roadData = (async () => {
+      for (const path of new Set(paths)) {
+        try {
+          const response = await fetch(path);
+          if (!response.ok) continue;
+          const value = await response.json();
+          if (value?.type === "FeatureCollection") return value;
+        } catch (error) {
+          // The configured tile layer remains available if a static proxy strips this path.
+        }
+      }
+      throw new Error("Local road layer unavailable");
+    })().catch((error) => {
+      roadData = undefined;
+      throw error;
+    });
+  }
+  return roadData;
+}
+
+export default function ({ parentElement, data, setStateValue }) {
+  const root = parentElement.querySelector(".fengtai-departure-map");
   const message = parentElement.querySelector(".fengtai-map-status");
+  const selected = data.selected;
+  const leaflet = window.L;
   let map;
   let observer;
   let disposed = false;
   let pendingBounds;
 
   try {
-    const leaflet = globalThis.L;
-    const selected = data.selected;
     const center = selected ? [selected.lat, selected.lng] : [39.855, 116.277];
-    map = leaflet.map(mapElement).setView(center, selected?.zoom ?? (selected ? 15 : 12));
+    map = leaflet.map(root, { preferCanvas: true, zoomSnap: 0.5 }).setView(center, selected?.zoom ?? (selected ? 15 : 12));
     map.attributionControl.setPrefix(false);
-    const attribution = '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>';
-    map.attributionControl.addAttribution(attribution);
-
+    map.attributionControl.addAttribution('<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>');
+    root.classList.toggle("fengtai-map-pick", !data.readonly);
     const tiles = leaflet.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 });
     tiles.addTo(map);
-
-    if (data.showRoads) {
-      roadData ??= fetch("app/static/local_roads.geojson").then((response) => response.json());
-      roadData.then((roads) => {
-        if (disposed) return;
-        leaflet.geoJSON(roads, {
-          interactive: false,
-          style: { color: "#647d93", weight: 1.6, opacity: 0.65 },
-        }).addTo(map);
-      }).catch(() => { roadData = undefined; });
-    }
+    localRoads().then((roads) => {
+      if (disposed) return;
+      leaflet.geoJSON(roads, {
+        interactive: false,
+        style: { color: "#6b887c", weight: 1.3, opacity: 0.52 },
+      }).addTo(map).bringToBack();
+    }).catch(() => {});
 
     let marker;
-    function showPoint(lat, lng) {
+    let scopeCircle;
+    function mark(lat, lng) {
       if (marker) marker.setLatLng([lat, lng]);
       else marker = leaflet.circleMarker([lat, lng], {
-        radius: 8, color: "#fff", weight: 2, fillColor: "#d4662f", fillOpacity: 1, interactive: false,
+        radius: 8, color: "#fff", weight: 2, fillColor: "#a64c34", fillOpacity: 1, interactive: false,
       }).addTo(map);
-      message.textContent = `已选位置  ${lng.toFixed(6)}°E，${lat.toFixed(6)}°N`;
+      if (data.radius) {
+        if (scopeCircle) scopeCircle.setLatLng([lat, lng]);
+        else scopeCircle = leaflet.circle([lat, lng], {
+          radius: 1000 * data.radius, color: "#425c4d", weight: 2, fillOpacity: 0.13, interactive: false,
+        }).addTo(map).bringToBack();
+      }
+      message.textContent = `已选位置 ${lng.toFixed(5)}°E，${lat.toFixed(5)}°N`;
     }
 
-    if (data.readonly && data.segment) {
-      const route = leaflet.geoJSON(data.segment, { style: { color: "#bb531f", weight: 6 } }).addTo(map);
-      pendingBounds = route.getBounds();
-      message.textContent = "橙色线表示路段在主表中的范围。";
+    if (data.readonly) {
+      const feature = leaflet.featureGroup().addTo(map);
+      for (const road of data.segments ?? []) {
+        leaflet.geoJSON(road, { style: { color: "#a64c34", weight: 4, opacity: 0.9 } }).addTo(feature);
+      }
+      if (data.route?.length > 1) {
+        leaflet.polyline(data.route.map(({ lat, lng }) => [lat, lng]), {
+          color: "#264f44", dashArray: "7 7", weight: 3, opacity: 0.86,
+        }).addTo(feature);
+      }
+      for (const [index, stop] of (data.route ?? []).entries()) {
+        const label = stop.label || `第 ${index} 站`;
+        leaflet.circleMarker([stop.lat, stop.lng], { radius: 7, color: "white", weight: 2, fillOpacity: 1,
+          fillColor: index === 0 ? "#2c6153" : "#ac583d" }).bindTooltip(textLabel(label)).addTo(feature);
+      }
+      pendingBounds = feature.getBounds();
+      message.textContent = "实线为目标路段，虚线为班组访问顺序。";
     } else {
-      if (selected) showPoint(selected.lat, selected.lng);
-      else message.textContent = "点击地图为当前班组设置出发地。";
+      if (selected) mark(selected.lat, selected.lng);
+      else message.textContent = data.hint || "在地图上点选位置，选中的坐标会显示在下方。";
       map.on("click", ({ latlng }) => {
-        const { lat, lng } = latlng;
-        showPoint(lat, lng);
-        setTriggerValue("picked", { lat, lng, zoom: map.getZoom() });
+        const lat = +latlng.lat.toFixed(6);
+        const lng = +latlng.lng.toFixed(6);
+        mark(lat, lng);
+        setStateValue("picked", { lat, lng, zoom: map.getZoom() });
       });
     }
     observer = new ResizeObserver(() => {
-      if (!mapElement.clientWidth || !mapElement.clientHeight) return;
+      if (!root.clientWidth || !root.clientHeight) return;
       map.invalidateSize({ pan: false });
       if (pendingBounds?.isValid()) {
-        map.fitBounds(pendingBounds, { padding: [30, 30], maxZoom: 17 });
+        map.fitBounds(pendingBounds, { padding: [22, 22], maxZoom: 15 });
         pendingBounds = undefined;
       }
     });
-    observer.observe(mapElement);
+    observer.observe(root);
   } catch (error) {
     console.error(error);
-    message.textContent = "地图暂时无法加载。可以通过地点搜索设置出发地。";
+    message.textContent = "地图暂时无法加载。地点搜索和经纬度输入仍可使用。";
   }
-
   return () => {
     disposed = true;
     observer?.disconnect();
