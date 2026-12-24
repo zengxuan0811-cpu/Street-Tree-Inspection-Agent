@@ -1,6 +1,6 @@
 """Read an hourly wind forecast for the selected part of Fengtai."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 
@@ -38,9 +38,11 @@ def forecast_summary(raw, points, now, trigger):
         hourly = sample["hourly"]
         values = [(datetime.fromisoformat(time), float(gust)) for time, gust in
                   zip(hourly["time"], hourly["wind_gusts_10m"]) if gust is not None]
+        values = [(time, gust) for time, gust in values if time > now]
         if not values:
             continue
-        active = [max(time, now) for time, gust in values if gust >= trigger]
+        # Wind gusts are maxima for the hour ending at the reported timestamp.
+        active = [max(time - timedelta(hours=1), now) for time, gust in values if gust >= trigger]
         if active:
             first_hits.append(min(active))
         samples.append({"lat": lat, "lng": lng, "gust": max(value for _, value in values)})
