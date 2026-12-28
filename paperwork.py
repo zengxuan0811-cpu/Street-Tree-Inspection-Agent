@@ -41,7 +41,7 @@ def crew_sheet(plan, crew):
     start = crew["start"]
     back = plan["return_to_base"]
     elapsed = crew["used"] + crew["return_minutes"]
-    mode = "历史推演" if plan["historical"] else "风前部署"
+    mode = "模拟演练" if plan.get("simulated") else "历史推演" if plan["historical"] else "风前部署"
     title = f"{crew['name']} · 巡检简报"
     context = f"{mode} · {plan['area']} · {clock(plan)}（北京时间）"
     facts = (
@@ -91,6 +91,7 @@ def crew_sheet(plan, crew):
 def crew_package(plan, crew):
     stops = [{"id": item["id"], "checks": item["checks"]} for item in crew["stops"]]
     return json.dumps({"version": 1, "plan": plan["id"], "historical": plan["historical"],
+                       "simulated": bool(plan.get("simulated")),
                        "crew": {"id": crew["id"], "name": crew["name"], "stops": stops}},
                       ensure_ascii=False, indent=2)
 
@@ -115,7 +116,7 @@ def parse_crew_package(data, segments):
         if not isinstance(checks, list) or any(not isinstance(check, str) for check in checks):
             raise ValueError("无效的检查事项。")
         stops.append({"id": key, "road": segments[key], "checks": checks[:20]})
-    return {"id": package["plan"], "historical": package["historical"],
+    return {"id": package["plan"], "historical": package["historical"], "simulated": package.get("simulated") is True,
             "crews": [{"id": source["id"], "name": str(source["name"])[:100], "stops": stops}]}
 
 
@@ -139,7 +140,8 @@ def field_archive(plan, entries):
         archive.writestr("现场回执.csv", table.getvalue().encode("utf-8-sig"))
         archive.writestr("现场回执.html", receipt_brief(plan, records))
         archive.writestr("records.json", json.dumps({"version": 1, "plan": plan["id"],
-                                                   "historical": plan["historical"], "entries": records}, ensure_ascii=False))
+                                                   "historical": plan["historical"], "simulated": bool(plan.get("simulated")),
+                                                   "entries": records}, ensure_ascii=False))
     return output.getvalue()
 
 
@@ -150,7 +152,7 @@ def archive_observations(data, roads, now):
         if manifest.file_size > 2 * 1024 * 1024:
             raise ValueError("回执索引文件过大。")
         payload = json.loads(archive.read(manifest))
-    if payload.get("version") != 1 or payload.get("historical") is not False:
+    if payload.get("version") != 1 or payload.get("historical") is not False or payload.get("simulated") is True:
         raise ValueError("请选择风前部署导出的现场回执。")
     observations = {}
     for row in payload["entries"]:

@@ -31,6 +31,11 @@
 .road-evidence-row p { margin: .25rem 0 0; color: #515d4d; font-size: .84rem; }
 .fengtai-route-pin { border: 2px solid #fbfaf4; border-radius: 50%; color: white; background: var(--route-pin, #386151);
   font: 700 11px/20px system-ui, sans-serif; text-align: center; box-shadow: 0 1px 3px #323a2e55; }
+.fengtai-route-pin.timeline-current { background: #8b5c29; }
+.fengtai-route-pin.timeline-next { background: #505764; }
+.mobile-visit { border-top: 3px solid #789078; background: #eff2e6; padding: .85rem 1rem; margin-bottom: .55rem; }
+.mobile-visit h2 { margin: 0 0 .3rem; padding: 0; }
+.mobile-visit p { margin: 0; color: #485d4b; font-size: .88rem; }
 
 @media(max-width: 680px) {
   [data-testid="stMainBlockContainer"] { padding-top: .9rem; }

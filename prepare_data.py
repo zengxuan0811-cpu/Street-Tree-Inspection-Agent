@@ -5,7 +5,7 @@ import csv
 import gzip
 import json
 import shutil
-from datetime import datetime
+from datetime import date, datetime, time
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -54,12 +54,37 @@ def project_sheet(sheet, key, fields):
 
 
 def encode_date(value):
-    if isinstance(value, datetime):
+    if isinstance(value, (datetime, time)):
         return value.isoformat()
     raise TypeError(type(value).__name__)
 
 
+def review_snapshot(sheet):
+    records = project_sheet(sheet, "备案号", {
+        "事发日期": "incident_on", "事发时刻": "incident_time",
+        "倒折候选路段ID": "candidate_ids", "空间说明": "scope_note",
+    })
+    linked = {key: row for key, row in records.items() if row["candidate_ids"]}
+    events = []
+    for case_id, row in linked.items():
+        if not row["incident_on"]:
+            continue
+        day = row["incident_on"]
+        if isinstance(day, datetime):
+            day = day.date()
+        elif isinstance(day, str):
+            day = date.fromisoformat(day)
+        event_time = row["incident_time"]
+        if isinstance(event_time, str):
+            event_time = time.fromisoformat(event_time)
+        events.append({"id": case_id, "date": day.isoformat(), "at": datetime.combine(day, event_time) if event_time else None,
+                       "roads": str(row["candidate_ids"]).split(","), "scope": row["scope_note"]})
+    return {"total": len(records), "linked": len(linked), "events": events}
+
+
 def prepare(master_path, ranking_path):
+    data_dir = Path(__file__).resolve().parent / "data"
+    data_dir.mkdir(exist_ok=True)
     workbook = load_workbook(master_path, read_only=True, data_only=True, keep_links=False)
     try:
         segments = project_sheet(workbook["路段主表"], "路段ID", SEGMENT_COLUMNS)
@@ -68,6 +93,7 @@ def prepare(master_path, ranking_path):
             "首次公开时间": "published_at", "事件类别": "kind", "具体问题": "issue",
             "处置地点": "location", "原表链接": "reference", "天气描述": "weather",
         })
+        review = review_snapshot(workbook["备案索引"])
     finally:
         workbook.close()
     with ranking_path.open(encoding="utf-8-sig", newline="") as source:
@@ -80,8 +106,8 @@ def prepare(master_path, ranking_path):
     if not ranking_keys:
         raise ValueError("排序表没有数据。")
 
-    data_dir = Path(__file__).resolve().parent / "data"
-    data_dir.mkdir(exist_ok=True)
+    (data_dir / "review_events.json").write_text(
+        json.dumps(review, ensure_ascii=False, default=encode_date, indent=2) + "\n", encoding="utf-8")
     with gzip.open(data_dir / "segment_catalog.json.gz", "wt", encoding="utf-8") as target:
         json.dump({"segments": segments, "warnings": warnings, "filings": filings}, target, ensure_ascii=False,
                   default=encode_date, separators=(",", ":"))

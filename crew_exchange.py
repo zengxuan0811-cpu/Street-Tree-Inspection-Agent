@@ -1,0 +1,84 @@
+"""Short-lived, per-crew task links and status summaries on one app instance."""
+
+import io
+import json
+from dataclasses import dataclass, field
+from secrets import token_urlsafe
+from threading import Lock
+from time import monotonic
+
+import qrcode
+
+from dispatch import RECENT_STATES
+
+
+LINK_HOURS = 6
+
+
+@dataclass
+class CrewLink:
+    package: str
+    roads: frozenset
+    expires: float
+    progress: dict = field(default_factory=dict)
+
+
+class CrewExchange:
+    def __init__(self, ttl=LINK_HOURS * 3600, limit=150, clock=monotonic):
+        self._links = {}
+        self._lock = Lock()
+        self._ttl = ttl
+        self._limit = limit
+        self._clock = clock
+
+    @staticmethod
+    def roads(package):
+        return frozenset(stop["id"] for stop in json.loads(package)["crew"]["stops"])
+
+    def _active(self, token):
+        entry = self._links.get(token)
+        if entry and entry.expires <= self._clock():
+            del self._links[token]
+            return None
+        return entry
+
+    def create(self, package):
+        with self._lock:
+            now = self._clock()
+            self._links = {key: entry for key, entry in self._links.items() if entry.expires > now}
+            if len(self._links) >= self._limit:
+                raise ValueError("接单码暂时达到容量上限，可下载班组交接文件。")
+            token = token_urlsafe(24)
+            self._links[token] = CrewLink(package, self.roads(package), now + self._ttl)
+            return token
+
+    def read(self, token):
+        with self._lock:
+            entry = self._active(token)
+            return (entry.package, dict(entry.progress)) if entry else None
+
+    def update(self, token, package):
+        with self._lock:
+            entry = self._active(token)
+            if entry:
+                entry.package = package
+                entry.roads = self.roads(package)
+
+    def record(self, token, road_id, status, timestamp, photo_count):
+        with self._lock:
+            entry = self._active(token)
+            if not entry or road_id not in entry.roads or status not in RECENT_STATES:
+                return False
+            entry.progress[road_id] = {"status": status, "time": timestamp, "photo_count": photo_count}
+            return True
+
+    def revoke(self, token):
+        with self._lock:
+            self._links.pop(token, None)
+
+
+def qr_image(url):
+    image = qrcode.make(url, border=4, box_size=6)
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()

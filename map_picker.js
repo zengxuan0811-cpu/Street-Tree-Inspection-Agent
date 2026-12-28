@@ -19,7 +19,7 @@ function localRoads() {
           const response = await fetch(path);
           if (!response.ok) continue;
           const value = await response.json();
-          if (value?.type === "FeatureCollection") return value;
+          if (["FeatureCollection", "MultiLineString", "LineString"].includes(value?.type)) return value;
         } catch (error) {
           // The configured tile layer remains available if a static proxy strips this path.
         }
@@ -86,7 +86,22 @@ export default function ({ parentElement, data, setStateValue }) {
       for (const road of data.segments ?? []) {
         leaflet.geoJSON(road, { style: { color: "#a64c34", weight: 4, opacity: 0.9 } }).addTo(feature);
       }
-      if (data.route?.length > 1) {
+      for (const line of data.networkLines ?? []) {
+        leaflet.polyline(line, { color: "#315d49", weight: 5, opacity: .9 }).addTo(feature);
+      }
+      for (const line of data.connectors ?? []) {
+        leaflet.polyline(line, { color: "#7e795e", weight: 2, dashArray: "3 6" }).addTo(feature);
+      }
+      for (const crew of data.crewRoutes ?? []) {
+        const coordinates = crew.points.map(({lat, lng}) => [lat, lng]);
+        leaflet.polyline(coordinates, { color: crew.color, weight: 2.6, dashArray: "7 7" }).addTo(feature);
+      }
+      for (const point of data.timeline ?? []) {
+        const icon = leaflet.divIcon({ className: `fengtai-route-pin timeline-${point.tone}`,
+          html: textLabel(point.badge), iconSize: [29, 26], iconAnchor: [14, 13] });
+        leaflet.marker([point.lat, point.lng], { icon, title: point.label }).bindTooltip(textLabel(point.label)).addTo(feature);
+      }
+      if (data.route?.length > 1 && !data.networkLines) {
         leaflet.polyline(data.route.map(({ lat, lng }) => [lat, lng]), {
           color: data.color || "#264f44", dashArray: "7 7", weight: 3, opacity: 0.86,
         }).addTo(feature);
@@ -104,7 +119,9 @@ export default function ({ parentElement, data, setStateValue }) {
           fillColor: index === 0 ? "#2c6153" : "#ac583d" }).bindTooltip(textLabel(label)).addTo(feature);
       }
       pendingBounds = feature.getBounds();
-      message.textContent = data.forecast?.length ? "砖红为预计达标，绿色为未见达标，黄褐色为预报不完整。"
+      if (data.timeline) message.textContent = "格点砖红色为本小时预计达标。站点编号表示班组和站序，绿色为预计已查，金色为预计巡检中。";
+      else if (data.networkLines) message.textContent = "深绿实线沿道路，砖红色标出巡检路段，短虚线连接路网与任务点。";
+      else message.textContent = data.forecast?.length ? "砖红为预计达标，绿色为未见达标，黄褐色为预报不完整。"
         : "实线为目标路段，虚线为班组访问顺序。";
     } else {
       if (selected) mark(selected.lat, selected.lng);
