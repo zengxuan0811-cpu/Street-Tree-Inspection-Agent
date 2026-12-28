@@ -83,6 +83,20 @@ def set_screen(screen):
     st.session_state.screen = screen
 
 
+def saved_input(key, default=None):
+    return st.session_state.dispatch_inputs.get(key, default)
+
+
+def saved_index(key, options, default=None):
+    value = saved_input(key, default)
+    return options.index(value) if value in options else 0
+
+
+def crew_label(crew):
+    number = crew["id"].removeprefix("team_")
+    return f"班组 {number} · {crew['name'] or '待命名'}"
+
+
 def remember_place(key, places):
     value = st.session_state.get(f"place_{key}")
     if value in places:
@@ -143,12 +157,13 @@ def recorded_weather(key, record):
 def historical_inputs(warnings):
     ids = sorted((key for key, item in warnings.items() if "大风" in item["kind"]),
                  key=lambda key: warnings[key]["issued_at"], reverse=True)
-    key = st.selectbox("历史预警", ids, index=ids.index(HISTORY_DEFAULT) if HISTORY_DEFAULT in ids else 0, key="cfg_history", format_func=lambda i:
+    key = st.selectbox("历史预警", ids, index=saved_index("cfg_history", ids, HISTORY_DEFAULT), key="cfg_history", format_func=lambda i:
                        f"{warnings[i]['issued_at'][:16].replace('T', ' ')} · {warnings[i]['kind']}{warnings[i]['level']} · {i}")
     record = warnings[key]
     issued = datetime.fromisoformat(record["issued_at"])
     end = datetime.fromisoformat(record["valid_until"]) if record["valid_until"] else None
-    at = st.datetime_input("历史调度时刻（北京时间）", issued, key=f"cfg_history_at_{key}")
+    time_key = f"cfg_history_at_{key}"
+    at = st.datetime_input("历史调度时刻（北京时间）", saved_input(time_key, issued), key=time_key)
     if record["description"]:
         st.write(record["description"])
     st.caption(f"预警范围 · {record['area'] or '待核对'}　｜　丰台适用范围 · {record['coverage'] or '待核对'}")
@@ -164,27 +179,33 @@ def historical_inputs(warnings):
 
 
 def live_inputs():
-    source = st.radio("天气来源", ["在线阵风预报", "录入正式预警"], horizontal=True, key="cfg_weather")
+    sources = ["在线阵风预报", "录入正式预警"]
+    source = st.radio("天气来源", sources, index=saved_index("cfg_weather", sources), horizontal=True, key="cfg_weather")
     if source == "在线阵风预报":
         left, right = st.columns(2)
-        hours = left.selectbox("预报时段", [24, 48], format_func=lambda value: f"未来 {value} 小时", key="cfg_hours")
-        threshold = right.number_input("用于调度的阵风触发值（m/s）", 5.0, 40.0, 13.9, 0.5, key="cfg_trigger")
+        periods = [24, 48]
+        hours = left.selectbox("预报时段", periods, index=saved_index("cfg_hours", periods),
+                               format_func=lambda value: f"未来 {value} 小时", key="cfg_hours")
+        threshold = right.number_input("用于调度的阵风触发值（m/s）", 5.0, 40.0,
+                                       saved_input("cfg_trigger", 13.9), 0.5, key="cfg_trigger")
         st.caption("按 Open-Meteo 小时预报筛查预计达到触发值的区域。触发值可按项目方案调整，正式预警请按公告录入。")
         return {"title": "在线阵风预报", "source": "Open-Meteo", "hours": hours,
                 "trigger": threshold, "level": ""}, []
 
     base = st.session_state.base_time
     left, right = st.columns([2, 1])
-    title = left.text_input("公告名称", placeholder="例如 丰台区大风蓝色预警", key="cfg_notice").strip()
-    level = right.selectbox("预警等级", ["蓝色", "黄色", "橙色", "红色", "原文未标明"], key="cfg_level")
+    title = left.text_input("公告名称", saved_input("cfg_notice", ""), placeholder="例如 丰台区大风蓝色预警", key="cfg_notice").strip()
+    levels = ["蓝色", "黄色", "橙色", "红色", "原文未标明"]
+    level = right.selectbox("预警等级", levels, index=saved_index("cfg_level", levels), key="cfg_level")
     st.caption("按公告选择影响范围。局部预警可在下方点选影响中心并设置半径。")
     left, middle, right = st.columns(3)
-    issued = left.datetime_input("公告发布时间", base, key="cfg_issued")
-    start = middle.datetime_input("预计大风开始", base + timedelta(hours=4), key="cfg_start")
-    end = right.datetime_input("预计大风结束", base + timedelta(hours=24), key="cfg_end")
+    issued = left.datetime_input("公告发布时间", saved_input("cfg_issued", base), key="cfg_issued")
+    start = middle.datetime_input("预计大风开始", saved_input("cfg_start", base + timedelta(hours=4)), key="cfg_start")
+    end = right.datetime_input("预计大风结束", saved_input("cfg_end", base + timedelta(hours=24)), key="cfg_end")
     left, right = st.columns(2)
-    gust = left.number_input("公告预计最大阵风（m/s，可留空）", 0.0, 80.0, value=None, step=0.5, key="cfg_gust")
-    reference = right.text_input("公告来源", placeholder="发布机构、公告编号或网址", key="cfg_reference").strip()
+    gust = left.number_input("公告预计最大阵风（m/s，可留空）", 0.0, 80.0, value=saved_input("cfg_gust"), step=0.5, key="cfg_gust")
+    reference = right.text_input("公告来源", saved_input("cfg_reference", ""),
+                                 placeholder="发布机构、公告编号或网址", key="cfg_reference").strip()
     errors = []
     if not title or not reference:
         errors.append("请填写正式预警的名称和来源。")
@@ -200,23 +221,24 @@ def live_inputs():
 
 def team_inputs(places):
     columns = st.columns([1, 1, 2])
-    count = columns[0].number_input("可用班组数", 1, 10, 2, key="cfg_count")
-    maximum = columns[1].number_input("本批路段数上限", 1, 200, 30, key="cfg_maximum")
-    back = columns[2].checkbox("工时预留返回出发点", value=True, key="cfg_back")
+    count = columns[0].number_input("可用班组数", 1, 10, saved_input("cfg_count", 2), key="cfg_count")
+    maximum = columns[1].number_input("本批路段数上限", 1, 200, saved_input("cfg_maximum", 30), key="cfg_maximum")
+    back = columns[2].checkbox("工时预留返回出发点", value=saved_input("cfg_back", True), key="cfg_back")
     teams = []
     for index in range(1, count + 1):
         key = f"team_{index}"
         name, minutes, speed = st.columns([2, 1, 1])
-        team = {"id": key, "name": name.text_input(f"班组 {index} 名称", f"巡检组 {index}", key=f"cfg_name_{index}").strip(),
-                "minutes": minutes.number_input(f"班组 {index} 可用分钟", 1, 720, 180, 15, key=f"cfg_minutes_{index}"),
-                "speed": speed.number_input(f"班组 {index} 计划速度（km/h）", 3, 65, 25, 1, key=f"cfg_speed_{index}")}
+        name_key, minutes_key, speed_key = f"cfg_name_{index}", f"cfg_minutes_{index}", f"cfg_speed_{index}"
+        team = {"id": key, "name": name.text_input(f"班组 {index} 名称", saved_input(name_key, f"巡检组 {index}"), key=name_key).strip(),
+                "minutes": minutes.number_input(f"班组 {index} 可用分钟", 1, 720, saved_input(minutes_key, 180), 15, key=minutes_key),
+                "speed": speed.number_input(f"班组 {index} 计划速度（km/h）", 3, 65, saved_input(speed_key, 25), 1, key=speed_key)}
         teams.append(team)
-    options = {team["id"]: team["name"] or team["id"] for team in teams}
+    options = {team["id"]: crew_label(team) for team in teams}
     selected = st.selectbox("为哪个班组选出发地", list(options), format_func=options.__getitem__)
     pick_location(selected, places, "搜索班组出发地")
     for team in teams:
         team["start"] = st.session_state.locations.get(team["id"])
-    st.caption("　｜　".join(f"{team['name'] or team['id']} · {team['start']['name'] if team['start'] else '待设置'}" for team in teams))
+    st.caption("　｜　".join(f"{crew_label(team)} · {team['start']['name'] if team['start'] else '待设置出发地'}" for team in teams))
     return teams, maximum, back
 
 
@@ -292,6 +314,28 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
             "return_to_base": back, "historical": historical}
 
 
+def issue_blocker(plan, access):
+    if access["failed"]:
+        return "本轮计划生成失败。这里保留上一轮计划供查阅和登记回执，已暂停派单与路线更新。"
+    if access["current"] is not plan:
+        return "任务单已更新，请从当前计划重新打开。"
+    first_wind = plan["weather"].get("first_wind")
+    if not plan["historical"] and first_wind and now_beijing() >= first_wind:
+        return "风前窗口已关闭。计划可查阅和登记回执，已停止补派、路线更新和派单文件下载。"
+    return ""
+
+
+def publish_plan(plan):
+    st.session_state.plan = plan
+    st.session_state.dispatch_access.update(current=plan, failed=False)
+
+
+def open_result(plan):
+    publish_plan(plan)
+    st.session_state.screen_next = RESULT
+    st.rerun()
+
+
 def load_history_case(catalog, ranking, trees, places):
     weather = recorded_weather(HISTORY_DEFAULT, catalog["warnings"][HISTORY_DEFAULT])
     teams = [{"id": f"team_{index}", "name": f"巡检组 {index}", "start": places[key], "speed": 25, "minutes": 180}
@@ -305,9 +349,7 @@ def load_history_case(catalog, ranking, trees, places):
         preset.update({f"cfg_name_{index}": team["name"], f"cfg_minutes_{index}": 180, f"cfg_speed_{index}": 25})
         st.session_state.locations[team["id"]] = team["start"]
     st.session_state.next_settings = preset
-    st.session_state.plan = {**plan, "case": True}
-    st.session_state.screen_next = RESULT
-    st.rerun()
+    open_result({**plan, "case": True})
 
 
 def import_feedback(catalog):
@@ -328,7 +370,8 @@ def import_feedback(catalog):
 
 def dispatch_board(catalog, ranking, trees, places):
     st.title("安排巡检")
-    mode = st.radio("工作模式", [LIVE, HISTORY], horizontal=True, key="cfg_mode")
+    modes = [LIVE, HISTORY]
+    mode = st.radio("工作模式", modes, index=saved_index("cfg_mode", modes), horizontal=True, key="cfg_mode")
     historical = mode == HISTORY
     st.subheader("1. 选择预警")
     if historical:
@@ -337,11 +380,12 @@ def dispatch_board(catalog, ranking, trees, places):
         at, upload = None, None
         weather, errors = live_inputs()
     st.subheader("2. 确定影响范围")
-    area_type = st.radio("地理筛选", ["丰台全区", "在地图上圈定局部范围"], horizontal=True,
+    areas = ["丰台全区", "在地图上圈定局部范围"]
+    area_type = st.radio("地理筛选", areas, index=saved_index("cfg_area", areas), horizontal=True,
                          label_visibility="collapsed", key="cfg_area")
     center, radius, area = None, 0, "丰台全区"
     if area_type != "丰台全区":
-        radius = st.slider("影响半径（km）", 0.5, 20.0, 3.0, 0.5, key="cfg_radius")
+        radius = st.slider("影响半径（km）", 0.5, 20.0, saved_input("cfg_radius", 3.0), 0.5, key="cfg_radius")
         center = pick_location("impact", places, "搜索影响范围中心", radius)
         if center:
             area = f"{center['name']}周边 {radius:g} km · 丰台区内"
@@ -353,6 +397,7 @@ def dispatch_board(catalog, ranking, trees, places):
         import_feedback(catalog)
     label = "生成历史推演" if historical else "生成风前部署与班组任务单"
     if st.button(label, type="primary"):
+        st.session_state.dispatch_access["failed"] = True
         errors.extend(f"请为班组 {index} 填写名称并设置出发地。"
                       for index, team in enumerate(teams, 1) if not team["name"] or not team["start"])
         if errors:
@@ -368,9 +413,7 @@ def dispatch_board(catalog, ranking, trees, places):
         except (UnicodeError, ValueError) as error:
             st.error(str(error))
         else:
-            st.session_state.plan = plan
-            st.session_state.screen_next = RESULT
-            st.rerun()
+            open_result(plan)
 
 
 OVERVIEW, COMPARE, STATIONS = "计划总览", "路线对照", "逐站明细"
@@ -382,14 +425,16 @@ def open_crew_view(view, crew_id):
 
 
 def use_route(plan, preview, baseline):
+    if issue_blocker(plan, st.session_state.dispatch_access):
+        return
     revised = adopt_route(plan, preview)
     revised["route_baselines"] = {**plan.get("route_baselines", {}), preview["id"]: baseline}
-    st.session_state.plan = revised
+    publish_plan(revised)
 
 
 def active_crew(plan):
     crews = {crew["id"]: crew for crew in plan["crews"]}
-    return crews[st.selectbox("选择班组", list(crews), format_func=lambda key: crews[key]["name"],
+    return crews[st.selectbox("选择班组", list(crews), format_func=lambda key: crew_label(crews[key]),
                               key="result_crew")]
 
 
@@ -427,7 +472,7 @@ def show_coverage(plan):
     st.write(f"本批已排 **{stats['count']} 段** · 班组工时合计 **{stats['used']} / {stats['available']} 分钟**")
 
 
-def show_route_comparison(plan):
+def show_route_comparison(plan, blocked):
     st.subheader("比较访问顺序")
     active = active_crew(plan)
     crew_id = active["id"]
@@ -480,7 +525,7 @@ def show_route_comparison(plan):
     if current_ids == preview_ids:
         st.caption("此方案已在本班组任务单中生效。")
     elif choice != "原方案" and set(current_ids).issubset(preview_ids):
-        st.button("采用此路线并更新任务单", type="primary", key=f"adopt_{crew_id}",
+        st.button("采用此路线并更新任务单", type="primary", key=f"adopt_{crew_id}", disabled=blocked,
                   on_click=use_route, args=(plan, preview, ref))
     elif choice != "原方案":
         st.caption("班组已有已下发任务，此预览不会覆盖现行任务单。")
@@ -523,28 +568,46 @@ def show_stop_details(plan, filings):
     st.write("\n".join(f"- {check}" for check in stop["checks"]))
 
 
-def show_roster(plan):
+def dispatch_download(render_file, plan, crew, access):
+    # Download generation runs when requested, including from a tab opened before the window closed.
+    if reason := issue_blocker(plan, access):
+        raise ValueError(reason)
+    data = render_file(plan, crew)
+    if reason := issue_blocker(plan, access):
+        raise ValueError(reason)
+    return data
+
+
+@st.fragment(run_every="15s")
+def watch_wind_window(plan, access):
+    if issue_blocker(plan, access):
+        st.rerun()
+
+
+def show_roster(plan, blocked):
     st.subheader("各班组任务单")
+    access = st.session_state.dispatch_access
     for i, crew in enumerate(plan["crews"]):
         if i % 2 == 0:
             pair = st.columns(2)
         with pair[i % 2].container(border=True):
-            st.markdown(f"### {escape(crew['name'])}")
+            st.markdown(f"### {escape(crew_label(crew))}")
             st.write(f"{crew['start']['name']}出发 · {len(crew['stops'])} 段 · {minutes_used(crew)} / {crew['budget']} 分钟")
             if crew["id"] in plan.get("route_baselines", {}):
                 st.caption("已采用调整后的路线")
-            st.download_button(f"下载{crew['name']}任务单", data=crew_sheet(plan, crew),
+            st.download_button(f"下载{crew['name']}任务单", data=partial(dispatch_download, crew_sheet, plan, crew, access),
                                file_name=f"{crew['id']}-{plan['id']}-巡检任务单.html", mime="text/html",
-                               key=f"sheet_{crew['id']}", type="primary", on_click="ignore", width="stretch")
+                               key=f"sheet_{crew['id']}", type="primary", on_click="ignore", disabled=blocked, width="stretch")
             actions = st.columns(2)
             actions[0].button("比较访问顺序", key=f"review_{crew['id']}", width="stretch",
                               on_click=open_crew_view, args=(COMPARE, crew["id"]))
             actions[1].button("查看逐站明细", key=f"detail_button_{crew['id']}", width="stretch", disabled=not crew["stops"],
                               on_click=open_crew_view, args=(STATIONS, crew["id"]))
             if crew["stops"]:
-                st.download_button("下载班组交接 JSON", data=crew_package(plan, crew),
+                st.download_button("下载班组交接 JSON", data=partial(dispatch_download, crew_package, plan, crew, access),
                                    file_name=f"{crew['id']}-{plan['id']}-班组交接.json", mime="application/json",
-                                   key=f"package_{crew['id']}", on_click="ignore", help="在另一设备的现场回执页打开")
+                                   key=f"package_{crew['id']}", on_click="ignore", disabled=blocked,
+                                   help="在另一设备的现场回执页打开")
     with st.expander("筛选范围、候补路段与排序依据", key="candidate_list", on_change="rerun") as panel:
         st.caption(f"范围内 {plan['count']:,} 段 · 进入优先序列 {len(plan['ranked']):,} 段 · 候补 {len(plan['unassigned']):,} 段")
         if panel.open:
@@ -572,22 +635,27 @@ def show_result(plan, filings):
     if weather.get("first_wind"):
         details.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
     st.caption(" · ".join(details))
+    access = st.session_state.dispatch_access
+    reason = issue_blocker(plan, access)
+    if reason:
+        st.warning(reason)
+    elif not plan["historical"] and weather.get("first_wind"):
+        watch_wind_window(plan, access)
     show_coverage(plan)
     if not plan["ranked"]:
         st.info("本范围内尚未发现达到触发值的路段。" if "trigger" in weather else "这个范围没有符合本次历史条件的排序记录。")
-    elif plan["window"] == 0:
-        st.warning("预计大风已到达，风前可用工时为 0。本次只保留待复查路段清单。")
-    elif not plan["assigned"]:
+    elif not plan["assigned"] and not reason:
         st.warning("当前工时与出发地条件下没有排入的任务，可调整班组资源或范围。")
     if plan["window"] is not None:
         st.caption(f"风前窗口约 {plan['window']} 分钟。各班组按这个窗口和自身可用工时中较短的一项排程。")
     view = st.radio("结果视图", [OVERVIEW, COMPARE, STATIONS], horizontal=True, key="result_view", label_visibility="collapsed")
     if view == COMPARE:
-        show_route_comparison(plan)
+        show_route_comparison(plan, blocked=bool(reason))
     elif view == STATIONS:
         show_stop_details(plan, filings)
     else:
-        show_roster(plan)
+        show_roster(plan, blocked=bool(reason))
+
 
 def save_field(plan, road_id, road, crew, status, location, note, photos, keep_photos):
     records = st.session_state.field_records.setdefault(plan["id"], {})
@@ -634,7 +702,7 @@ def show_field(plan, segments):
     if not teams:
         st.info("这份计划暂未分派路段。")
         return
-    crew_id = st.selectbox("回执所属班组", list(teams), format_func=lambda key: teams[key]["name"])
+    crew_id = st.selectbox("回执所属班组", list(teams), format_func=lambda key: crew_label(teams[key]))
     crew = teams[crew_id]
     stops = {stop["id"]: stop for stop in crew["stops"]}
     road_id = st.selectbox("巡检路段", list(stops), format_func=lambda key: f"{stops[key]['road']['map_name']} · {key}")
@@ -686,15 +754,23 @@ map_widget = st.components.v2.component(
 for state_key, default in [("locations", {}), ("observations", {}), ("field_records", {}), ("base_time", now_beijing())]:
     if state_key not in st.session_state:
         st.session_state[state_key] = default
+if "dispatch_access" not in st.session_state:
+    st.session_state.dispatch_access = {"current": st.session_state.get("plan"), "failed": False}
+if "dispatch_inputs" not in st.session_state:
+    st.session_state.dispatch_inputs = {}
+for key in list(st.session_state):
+    if key.startswith("cfg_"):
+        st.session_state.dispatch_inputs[key] = st.session_state[key]
 if screen := st.session_state.pop("screen_next", None):
     st.session_state.screen = screen
     st.session_state.result_view = OVERVIEW
     st.session_state.result_crew = "team_1"
 for key, value in st.session_state.pop("next_settings", {}).items():
-    st.session_state[key] = value
-for setting in list(st.session_state):
-    if setting.startswith("cfg_") or setting in {"result_view", "result_crew"}:
-        st.session_state[setting] = st.session_state[setting]
+    st.session_state.pop(key, None)
+    st.session_state.dispatch_inputs[key] = value
+for key in ("result_view", "result_crew"):
+    if key in st.session_state:
+        st.session_state[key] = st.session_state[key]
 
 catalog, ranking, tree_features, places = datasets()
 st.html(ROOT / "style.css")
