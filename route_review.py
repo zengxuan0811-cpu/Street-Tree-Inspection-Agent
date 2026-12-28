@@ -1,26 +1,56 @@
 """Compare one crew's route without taking tasks from another crew."""
 
+from collections import Counter
+
 from dispatch import planned_leg
+
+
+LEVEL_ORDER = {"P1": 0, "优先": 0, "P2": 1, "较高": 1, "P3": 2, "常规": 2, "P4": 3}
 
 
 def minutes_used(crew):
     return crew["used"] + crew["return_minutes"]
 
 
+def route_snapshot_key(crews):
+    order = tuple(tuple(stop["id"] for stop in crew["stops"]) for crew in crews)
+    return str(hash(order))
+
+
 def highest_level(ranked):
-    return "P1" if any(task["level"] == "P1" for task in ranked) else (ranked[0]["level"] if ranked else "")
+    return min((task["level"] for task in ranked), key=lambda level: (LEVEL_ORDER.get(level, 99), level), default="")
+
+
+def primary_level(ranked):
+    """Return the fixed top-priority tier, never a lower tier promoted by absence."""
+    levels = {task["level"] for task in ranked}
+    return "P1" if "P1" in levels else "优先" if "优先" in levels else ""
 
 
 def coverage(ranked, crews):
     level = highest_level(ranked)
     stops = [stop for crew in crews for stop in crew["stops"]]
-    total = sum(task["level"] == level for task in ranked)
-    assigned = sum(task["level"] == level for task in stops)
+    totals = Counter(task["level"] for task in ranked)
+    assigned_by_level = Counter(stop["level"] for stop in stops)
+    tiers = []
+    for name in sorted(totals, key=lambda value: (LEVEL_ORDER.get(value, 99), value)):
+        total = totals[name]
+        assigned = assigned_by_level.get(name, 0)
+        tiers.append({"level": name, "total": total, "covered": assigned, "uncovered": total - assigned,
+                      "coverage": 100 * assigned / total if total else None})
+    total = totals.get(level, 0)
+    assigned = assigned_by_level.get(level, 0)
+    primary = primary_level(ranked)
+    top = next((tier for tier in tiers if tier["level"] == primary), None)
     used = sum(minutes_used(crew) for crew in crews)
     available = sum(crew["budget"] for crew in crews)
     return {"level": level, "total": total, "covered": assigned, "uncovered": total - assigned,
             "count": len(stops), "used": used, "available": available,
             "coverage": 100 * assigned / total if total else None,
+            "ranked_total": len(ranked), "overall_coverage": 100 * len(stops) / len(ranked) if ranked else None,
+            "tiers": tiers, "primary_level": primary or None,
+            "primary_total": top["total"] if top else 0, "primary_covered": top["covered"] if top else 0,
+            "primary_coverage": top["coverage"] if top else None,
             "utilization": 100 * used / available if available else None}
 
 
@@ -104,3 +134,12 @@ def adopt_route(plan, revised):
     occupied = {task["id"] for crew in crews for task in crew["stops"]}
     return {**plan, "crews": crews, "assigned": len(occupied),
             "unassigned": [task for task in plan["unassigned"] if task["id"] not in occupied]}
+
+
+def adopted_changes(plan):
+    crews = plan["crews"]
+    baseline = plan.get("route_baselines", {})
+    originals = [baseline.get(crew["id"], crew) for crew in crews]
+    old_roads = {stop["id"] for crew in originals for stop in crew["stops"]}
+    new_roads = [stop["road"]["map_name"] for crew in crews for stop in crew["stops"] if stop["id"] not in old_roads]
+    return {"before": coverage(plan["ranked"], originals), "after": coverage(plan["ranked"], crews), "added": new_roads}

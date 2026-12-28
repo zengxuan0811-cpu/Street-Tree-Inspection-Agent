@@ -14,6 +14,7 @@ button{font:inherit;font-weight:650;background:#365944;color:white;border:0;bord
 .brief-facts div{padding:.76rem .65rem}.brief-facts div+div{border-left:1px solid var(--line)}
 .brief-facts dt{color:var(--sub);font-size:.82rem}.brief-facts dd{margin:0;font-weight:700;font-size:1.07rem;font-variant-numeric:tabular-nums}
 .weather-note{background:#edf0e3;border-left:3px solid #749277;padding:.65rem .85rem;margin:.75rem 0 1rem}
+.emergency-note{background:#f4e7d8;border-left-color:#ab6739;color:#633d22}
 .route-layout{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:1rem;margin:.6rem 0 1.4rem;align-items:start}
 figure{margin:0}.route-drawing{width:100%;display:block;background:#edf0e5;border:1px solid var(--line)}
 .route-drawing text{font:700 11px system-ui,sans-serif;fill:white;text-anchor:middle}

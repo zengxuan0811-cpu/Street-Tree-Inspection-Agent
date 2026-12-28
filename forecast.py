@@ -9,6 +9,21 @@ import requests
 API = "https://api.open-meteo.com/v1/forecast"
 
 
+def pre_wind_window(first_wind, at):
+    """Return remaining pre-wind minutes and whether the wind interval has started.
+
+    The forecast is hourly.  When the current hour already reaches the trigger,
+    its interval started at the top of the hour and the pre-wind window is over.
+    The caller must then switch to emergency allocation instead of capping every
+    crew's usable minutes at zero.
+    """
+    if first_wind is None:
+        return None, False
+    started = first_wind <= at
+    minutes = max(0, int((first_wind - at).total_seconds() // 60))
+    return minutes, started
+
+
 def forecast_points(roads):
     cells = {}
     for road in roads.values():

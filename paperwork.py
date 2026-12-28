@@ -16,10 +16,17 @@ from dispatch import RECENT_STATES
 
 
 PHOTO_LIMIT = 4 * 1024 * 1024
+EMERGENCY_NOTE = "待命方案。现场核验风况、道路管制和作业条件后再出发。强风期间避开危险树木，按主管部门要求暂停露天作业。"
 
 
 def clock(plan, minutes=0):
     return (plan["at"] + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M")
+
+
+def visit_time(plan, minutes):
+    if plan.get("emergency"):
+        return f"出发后 {minutes} 分钟"
+    return clock(plan, minutes)[11:]
 
 
 def route_for(crew, back):
@@ -41,14 +48,15 @@ def crew_sheet(plan, crew):
     start = crew["start"]
     back = plan["return_to_base"]
     elapsed = crew["used"] + crew["return_minutes"]
-    mode = "模拟演练" if plan.get("simulated") else "历史推演" if plan["historical"] else "风前部署"
+    mode = ("模拟演练" if plan.get("simulated") else "历史推演" if plan["historical"]
+            else "应急响应" if plan.get("emergency") else "风前部署")
     title = f"{crew['name']} · 巡检简报"
     context = f"{mode} · {plan['area']} · {clock(plan)}（北京时间）"
     facts = (
         ("出发地", start["name"]),
         ("检查路段", f"{len(stops)} 段"),
         ("预计占用 / 可排", f"{elapsed} / {crew['budget']} 分钟"),
-        ("预计返回" if back else "预计结束", clock(plan, elapsed)[11:] if stops else "—"),
+        ("预计返回" if back else "预计结束", visit_time(plan, elapsed) if stops else "—"),
     )
     summary = "".join(fact(*item) for item in facts)
     weather = plan["weather"]
@@ -56,13 +64,20 @@ def crew_sheet(plan, crew):
     if weather.get("max_gust_mps") is not None:
         weather_lines.append(f"范围内阵风峰值 {weather['max_gust_mps']:.1f} m/s")
     if weather.get("first_wind"):
-        weather_lines.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
+        if plan.get("emergency"):
+            weather_lines.append(f"当前小时预计达到 {weather['trigger']:g} m/s 调度触发值，按应急响应排程"
+                                 if "trigger" in weather else "大风时段已开始，按应急响应排程")
+        else:
+            weather_lines.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
     note = f'<p class="weather-note">{escape(" · ".join(weather_lines))}</p>'
-    itinerary = [f'<li><time>{clock(plan)[11:]}</time>出发 · {escape(start["name"])}</li>']
+    if plan.get("emergency"):
+        note += f'<p class="weather-note emergency-note">{escape(EMERGENCY_NOTE)}</p>'
+    departure = "待命" if plan.get("emergency") else clock(plan)[11:]
+    itinerary = [f'<li><time>{departure}</time>出发地 · {escape(start["name"])}</li>']
     cards = []
     for index, stop in enumerate(stops, 1):
         road = stop["road"]
-        arrival = clock(plan, stop["arrival"])[11:]
+        arrival = visit_time(plan, stop["arrival"])
         name = escape(road["map_name"])
         itinerary.append(f'<li><time>{arrival}</time><a href="#stop-{index}">{index}. {name}</a></li>')
         items = "".join(f"<li>{escape(check)}</li>" for check in stop["checks"])
@@ -74,7 +89,7 @@ def crew_sheet(plan, crew):
                      f'<p><a class="map-link" href="{map_link(road["lat"], road["lng"])}">打开点位地图 · {location}</a></p>'
                      f'<ul>{items}</ul><p class="evidence">{escape(" · ".join(stop["evidence"]))}</p></article>')
     if back and stops:
-        itinerary.append(f'<li><time>{clock(plan, elapsed)[11:]}</time>返回出发地</li>')
+        itinerary.append(f'<li><time>{visit_time(plan, elapsed)}</time>返回出发地</li>')
     if stops:
         diagram = route_diagram(route_for(crew, back), stops)
         body = (f'<h2>访问顺序</h2><div class="route-layout"><figure>{diagram}'
@@ -91,7 +106,7 @@ def crew_sheet(plan, crew):
 def crew_package(plan, crew):
     stops = [{"id": item["id"], "checks": item["checks"]} for item in crew["stops"]]
     return json.dumps({"version": 1, "plan": plan["id"], "historical": plan["historical"],
-                       "simulated": bool(plan.get("simulated")),
+                       "simulated": bool(plan.get("simulated")), "emergency": bool(plan.get("emergency")),
                        "crew": {"id": crew["id"], "name": crew["name"], "stops": stops}},
                       ensure_ascii=False, indent=2)
 
@@ -117,6 +132,7 @@ def parse_crew_package(data, segments):
             raise ValueError("无效的检查事项。")
         stops.append({"id": key, "road": segments[key], "checks": checks[:20]})
     return {"id": package["plan"], "historical": package["historical"], "simulated": package.get("simulated") is True,
+            "emergency": package.get("emergency") is True,
             "crews": [{"id": source["id"], "name": str(source["name"])[:100], "stops": stops}]}
 
 
@@ -141,6 +157,7 @@ def field_archive(plan, entries):
         archive.writestr("现场回执.html", receipt_brief(plan, records))
         archive.writestr("records.json", json.dumps({"version": 1, "plan": plan["id"],
                                                    "historical": plan["historical"], "simulated": bool(plan.get("simulated")),
+                                                   "emergency": bool(plan.get("emergency")),
                                                    "entries": records}, ensure_ascii=False))
     return output.getvalue()
 

@@ -4,7 +4,7 @@ maxUploadSize = 85
 
 [theme]
 base = "light"
-primaryColor = "#355e4e"
-backgroundColor = "#f7f7ec"
-secondaryBackgroundColor = "#eef0e7"
-textColor = "#283a30"
+primaryColor = "#146859"
+backgroundColor = "#edf3f1"
+secondaryBackgroundColor = "#e3eeea"
+textColor = "#193833"

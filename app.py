@@ -18,11 +18,12 @@ import streamlit as st
 
 from crew_exchange import LINK_HOURS, CrewExchange, qr_image
 from dispatch import FILING_ID, RECENT_STATES, allocate, historical_evidence, match_forecasts, rank_roads, scoped_roads
-from forecast import forecast_points, forecast_samples, get_hourly
-from paperwork import archive_observations, clock, crew_package, crew_sheet, field_archive, map_link, parse_crew_package, photo_type, route_for
-from presentation import show_backtest, show_network, show_timeline
+from forecast import forecast_points, forecast_samples, get_hourly, pre_wind_window
+from paperwork import (EMERGENCY_NOTE, archive_observations, clock, crew_package, crew_sheet, field_archive,
+                       map_link, parse_crew_package, photo_type, route_for, visit_time)
+from presentation import show_backtest, show_dispatch_brief, show_network, show_timeline
 from road_network import RoadNetwork
-from route_review import adopt_route, coverage, minutes_used, reorder_crew, supplemental_routes
+from route_review import adopt_route, coverage, minutes_used, reorder_crew, route_snapshot_key, supplemental_routes
 from timeline import demo_weather
 
 
@@ -31,6 +32,7 @@ BEIJING = timezone(timedelta(hours=8))
 HISTORY_DEFAULT = "BJ-676474"
 CASE_PLACES = ("0_5453410797", "0_5158580594")
 PUBLIC_APP = "https://zengxuan0811-cpu-street-tree-inspection-agent-app-tshpmh.streamlit.app/"
+WIND_GUIDANCE = "https://yjglj.beijing.gov.cn/art/2022/10/31/art_2746_244058.html"
 LIVE, HISTORY = "风前部署", "历史推演"
 HOME, DESK, RESULT, FIELD = "首页", "调度台", "班组任务单", "现场回执"
 RANK_COLUMNS = {"路段ID", "道路名称", "起止范围", "优先分", "优先级", "排序依据"}
@@ -88,9 +90,10 @@ def artwork(name):
 
 
 def show_home(catalog, ranking, trees, places):
-    st.html(f'''<header class="wind-hero"><div class="wind-intro"><p class="wind-place">北京 · 丰台</p>
-        <h1>风来之前</h1><p class="wind-subtitle">行道树巡检调度台</p></div>
-        <img alt="一棵完整的行道槐树，树冠、树干和路缘树池都可见" src="data:image/webp;base64,{artwork('street-tree')}"></header>''')
+    st.html(f'''<header class="wind-hero">
+        <img alt="风雨将至的街巷里，一棵完整的行道槐树立在路侧" src="data:image/webp;base64,{artwork('tree-watch')}">
+        <div class="wind-intro"><p class="wind-place">北京市 · 丰台区</p><h1>风来之前</h1>
+        <p class="wind-subtitle">行道树巡检调度台</p></div><span class="scene-note">巡检场景示意</span></header>''')
     cards = (
         ("weather", "安排巡检", "选预警、划范围、填班组工时", DESK),
         ("route", "班组任务单", "看优先路段、比路线、下载任务单", RESULT),
@@ -98,7 +101,7 @@ def show_home(catalog, ranking, trees, places):
     )
     for column, (image, title, description, screen) in zip(st.columns(3, gap="medium"), cards):
         with column.container(border=True):
-            st.html(f'''<div class="desk-card"><img alt="" src="data:image/webp;base64,{artwork('desk-' + image)}">
+            st.html(f'''<div class="desk-card"><img alt="" src="data:image/webp;base64,{artwork('field-view-' + image)}">
                 <div><h2>{title}</h2><p>{description}</p></div></div>''')
             st.button(f"打开{title}", key=f"open_{image}", width="stretch", on_click=set_screen, args=(screen,))
     with st.container(border=True):
@@ -321,6 +324,7 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
         raise ValueError("所选影响范围内没有可用的丰台区路段，请调整范围。")
     score_source = "历史备案与路段证据重新筛查" if historical else "历史备案、树木线索与本轮天气重新筛查"
     window = None
+    emergency = False
     profiles = None
     if not historical and "trigger" in weather:
         points = forecast_points(roads)
@@ -339,7 +343,7 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
                        uncertain_roads=sum(bool(cell["missing_hours"]) for cell in profiles.values()))
         score_source = "路段证据 · 阵风峰值 · 最早达标时段 · 达标小时数"
     if not historical and weather.get("first_wind"):
-        window = max(0, int((weather["first_wind"] - at).total_seconds() // 60))
+        window, emergency = pre_wind_window(weather["first_wind"], at)
 
     filings = catalog["filings"]
     observed, density, unique = historical_evidence(universe, filings, cutoff)
@@ -355,12 +359,15 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
         trees = {}
     findings = {} if historical or weather.get("simulated") else st.session_state.observations
     ranked = rank_roads(roads, observed, density, filings, trees, findings, weather, source, profiles)
-    crews, unassigned = allocate(ranked, teams, maximum, window, back)
+    # A zero-minute pre-wind window must not starve the crews: once the wind
+    # interval has started, switch to emergency response using their full shift.
+    crews, unassigned = allocate(ranked, teams, maximum, None if emergency else window, back)
     return {"id": uuid4().hex[:10], "at": at, "area": area, "weather": weather, "count": len(roads), "maximum": maximum,
             "scope_center": center, "scope_radius": radius,
             "evidence_count": unique, "ranked": ranked, "crews": crews, "unassigned": unassigned,
             "assigned": sum(len(crew["stops"]) for crew in crews), "window": window, "score_source": score_source,
-            "return_to_base": back, "historical": historical, "simulated": bool(weather.get("simulated"))}
+            "return_to_base": back, "historical": historical, "simulated": bool(weather.get("simulated")),
+            "emergency": emergency}
 
 
 def issue_blocker(plan, access):
@@ -369,7 +376,13 @@ def issue_blocker(plan, access):
     if access["current"] is not plan:
         return "任务单已更新，请从当前计划重新打开。"
     first_wind = plan["weather"].get("first_wind")
-    if not plan["historical"] and first_wind and now_beijing() >= first_wind:
+    if plan["historical"]:
+        return ""
+    now = now_beijing()
+    end = plan["weather"].get("end")
+    if plan.get("emergency") and end and now >= end:
+        return "录入的预警时段已结束。该应急计划可查阅和登记回执，请重新筛查后派单。"
+    if not plan.get("emergency") and first_wind and now >= first_wind:
         return "风前窗口已关闭。计划可查阅和登记回执，已停止补派、路线更新和派单文件下载。"
     return ""
 
@@ -487,9 +500,12 @@ OVERVIEW, WIND, COMPARE, STATIONS = "计划总览", "风况与风险", "路线�
 TIMELINE, REVIEW, PHONE = "时间轴", "风后复盘", "手机接单"
 
 
-def open_crew_view(view, crew_id):
+def open_crew_view(view, crew_id, mode=None):
     st.session_state.result_view = view
     st.session_state.result_crew = crew_id
+    if mode:
+        plan_id = st.session_state.plan["id"]
+        st.session_state[f"route_mode_{plan_id}_{crew_id}"] = mode
 
 
 def use_route(plan, preview, baseline):
@@ -529,15 +545,24 @@ def show_route(plan, crew, key, color="#386151"):
 
 def show_coverage(plan):
     stats = coverage(plan["ranked"], plan["crews"])
-    level = stats["level"] or "最高优先级"
     columns = st.columns(4)
-    columns[0].metric(f"{level} 计划覆盖率", percent(stats["coverage"]))
-    columns[1].metric(f"{level} 已排 / 总数", f"{stats['covered']} / {stats['total']}")
-    columns[2].metric(f"{level} 待排", f"{stats['uncovered']} 段")
+    columns[0].metric("总体计划覆盖率", percent(stats["overall_coverage"]))
+    columns[1].metric("优先任务覆盖率", percent(stats["primary_coverage"]))
+    scope_label = "达标" if "trigger" in plan["weather"] else "入列"
+    columns[2].metric(f"已排 / {scope_label}", f"{stats['count']} / {stats['ranked_total']:,}")
     columns[3].metric("计划工时占用率", percent(stats["utilization"]))
-    if stats["total"]:
-        st.caption(f"已排入任务单的 {level} 路段 ÷ 本次筛选后的全部 {level} 路段。现场完成情况见「现场回执」。")
-    st.write(f"本批已排 **{stats['count']} 段** · 班组工时合计 **{stats['used']} / {stats['available']} 分钟**")
+    if stats["primary_level"]:
+        primary_note = (f"优先任务按 {stats['primary_level']} 档计算，已排 {stats['primary_covered']} / "
+                        f"{stats['primary_total']}。")
+    else:
+        primary_note = "本轮没有“优先”或 P1 档路段，优先任务覆盖率不适用。"
+    st.caption(f"{primary_note} 总体计划覆盖率为本轮已排路段占全部入列路段的比例。")
+    if stats["tiers"]:
+        st.caption("分档覆盖 · " + " · ".join(
+            f"**{tier['level']}** {tier['covered']}/{tier['total']}（{percent(tier['coverage'])}）"
+            for tier in stats["tiers"]))
+    st.write(f"本批已排 **{stats['count']} 段** · 待排 **{stats['ranked_total'] - stats['count']} 段** · "
+             f"班组工时合计 **{stats['used']} / {stats['available']} 分钟**")
 
 
 def show_first_checks(plan):
@@ -573,16 +598,18 @@ def show_wind_chart(cells, trigger):
     x_axis = {"field": "时段结束", "type": "ordinal", "sort": labels,
               "axis": {"values": labels[::max(1, len(labels) // 6)], "labelAngle": 0, "title": "北京时间 · 小时结束"}}
     y_axis = {"field": "最高阵风", "type": "quantitative", "title": "阵风（m/s）"}
-    spec = {"height": 250, "layer": [
-        {"mark": {"type": "area", "color": "#a4bfa6", "opacity": .48},
+    spec = {"height": 250, "background": "#18363c", "padding": 12,
+            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#d8ebe6", "titleColor": "#d8ebe6",
+                       "domainColor": "#628179", "tickColor": "#628179", "gridColor": "#365951"}}, "layer": [
+        {"mark": {"type": "area", "color": "#66b8a2", "opacity": .33},
          "encoding": {"x": x_axis, "y": y_axis, "y2": {"field": "最低阵风"}}},
-        {"mark": {"type": "line", "color": "#3c664f", "point": True},
+        {"mark": {"type": "line", "color": "#9cede0", "point": True},
          "encoding": {"x": x_axis, "y": y_axis, "tooltip": tooltips}},
-        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#a26246", "strokeDash": [6, 5]},
+        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#efb379", "strokeDash": [6, 5]},
          "encoding": {"y": {"field": "触发值", "type": "quantitative"}}},
     ]}
     st.vega_lite_chart(rows, spec, width="stretch", theme=None)
-    st.caption(f"绿线为当小时格点最高阵风，浅绿带为有数据格点的高低范围，虚线为 {trigger:g} m/s 触发值。")
+    st.caption(f"青色线为当小时格点最高阵风，色带为有数据格点的高低范围，琥珀色虚线为 {trigger:g} m/s 触发值。")
 
 
 def show_wind_risk(plan):
@@ -660,14 +687,17 @@ def show_route_comparison(plan, blocked):
         stats = coverage(plan["ranked"], scenario_crews)
         tier = stats["level"] or "最高级"
         summary.append({"方案": label, f"{active['name']}用时": f"{minutes_used(variant)} 分钟",
-                        "合计已排": f"{stats['count']} 段", f"{tier} 已排 / 总数": f"{stats['covered']} / {stats['total']}",
+                        "总体已排 / 达标": f"{stats['count']} / {stats['ranked_total']}（{percent(stats['overall_coverage'])}）",
+                        f"{tier} 已排 / 总数": f"{stats['covered']} / {stats['total']}",
                         f"{tier} 计划覆盖率": percent(stats["coverage"]), f"{tier} 待排": stats["uncovered"],
                         "合计工时占用率": f"{stats['used']} / {stats['available']} 分钟（{percent(stats['utilization'])}）"})
     st.dataframe(summary, hide_index=True, width="stretch")
     preferred = 2 if option else 1 if saved else 0
     choice = st.radio("地图路线", list(variants), index=preferred, horizontal=True, key=f"route_map_{plan['id']}_{crew_id}")
     preview = variants[choice]
-    show_route(plan, preview, f"compare_{plan['id']}_{crew_id}", "#9a513d" if choice == "原方案" else "#386151")
+    version = route_snapshot_key([preview])
+    show_route(plan, preview, f"compare_{plan['id']}_{crew_id}_{choice}_{option or 'none'}_{version}",
+               "#a45a43" if choice == "原方案" else "#1e6e64")
     if choice == "调整后补一段":
         added = candidates[option]["task"]["road"]
         st.caption(f"补入路段 · {added['map_name']} · {added['range'] or ''}")
@@ -694,7 +724,7 @@ def show_stop_details(plan, filings):
     mode = st.radio("路线画法", ["访问顺序", "机动车沿路网", "步行沿路网"], horizontal=True,
                     key=f"route_mode_{plan['id']}_{crew['id']}")
     if mode == "访问顺序":
-        show_route(plan, crew, f"detail_{plan['id']}_{crew['id']}")
+        show_route(plan, crew, f"detail_{plan['id']}_{crew['id']}_{route_snapshot_key([crew])}")
     else:
         points = tuple((point["lat"], point["lng"]) for point in route_for(crew, plan["return_to_base"]))
         with st.spinner("正在沿道路查找各站之间的连接…"):
@@ -725,7 +755,8 @@ def show_stop_details(plan, filings):
             if str(item.get("reference") or "").startswith("https://"):
                 st.markdown(f"[备案 {ref} · {item.get('location') or '原公告'}]({item['reference']})")
     st.markdown("#### 哪个班组去")
-    st.write(f"{crew['name']} · 从 {crew['start']['name']} 出发 · 预计 {clock(plan, stop['arrival'])} 抵达 · 检查 {stop['inspection']} 分钟")
+    arrival = visit_time(plan, stop["arrival"]) if plan.get("emergency") else clock(plan, stop["arrival"])
+    st.write(f"{crew['name']} · 从 {crew['start']['name']} 出发 · 预计 {arrival} 抵达 · 检查 {stop['inspection']} 分钟")
     st.markdown("#### 到场看什么")
     st.write("\n".join(f"- {check}" for check in stop["checks"]))
 
@@ -761,7 +792,7 @@ def show_roster(plan, blocked):
                 st.caption("已采用调整后的路线")
             if crew["stops"]:
                 first = crew["stops"][0]
-                st.caption(f"首站 {first['road']['map_name']} · 预计 {clock(plan, first['arrival'])[11:]} 抵达")
+                st.caption(f"首站 {first['road']['map_name']} · 预计 {visit_time(plan, first['arrival'])} 抵达")
             st.download_button(f"下载{crew['name']}任务单", data=partial(dispatch_download, crew_sheet, plan, crew, access),
                                file_name=f"{crew['id']}-{plan['id']}-巡检任务单.html", mime="text/html",
                                key=f"sheet_{crew['id']}", type="primary", on_click="ignore", disabled=blocked, width="stretch")
@@ -771,8 +802,11 @@ def show_roster(plan, blocked):
             actions[1].button("查看逐站明细", key=f"detail_button_{crew['id']}", width="stretch", disabled=not crew["stops"],
                               on_click=open_crew_view, args=(STATIONS, crew["id"]))
             if crew["stops"]:
-                st.button("手机接单与进度", key=f"phone_{crew['id']}", on_click=open_crew_view,
-                          args=(PHONE, crew["id"]), width="stretch")
+                tools = st.columns(2)
+                tools[0].button("按路网核算", key=f"network_cost_{crew['id']}", on_click=open_crew_view,
+                                args=(STATIONS, crew["id"], "机动车沿路网"), width="stretch")
+                tools[1].button("手机接单与进度", key=f"phone_{crew['id']}", on_click=open_crew_view,
+                                args=(PHONE, crew["id"]), width="stretch")
                 st.download_button("下载班组交接 JSON", data=partial(dispatch_download, crew_package, plan, crew, access),
                                    file_name=f"{crew['id']}-{plan['id']}-班组交接.json", mime="application/json",
                                    key=f"package_{crew['id']}", on_click="ignore", disabled=blocked,
@@ -792,7 +826,8 @@ def show_roster(plan, blocked):
 
 
 def show_result(plan, catalog):
-    mode = "模拟演练" if plan.get("simulated") else HISTORY if plan["historical"] else LIVE
+    mode = ("模拟演练" if plan.get("simulated") else HISTORY if plan["historical"]
+            else "应急响应" if plan.get("emergency") else LIVE)
     st.title(f"{mode} · 班组任务单")
     weather = plan["weather"]
     st.write(f"**{plan['area']} · {weather['title']}**")
@@ -802,12 +837,20 @@ def show_result(plan, catalog):
     if weather.get("fetched"):
         details.append(f"获取 {weather['fetched']:%m-%d %H:%M} · {len(weather['samples'])} 个预报格点")
     if weather.get("first_wind"):
-        details.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
+        details.append("风前窗口已结束 · 应急响应排程" if plan.get("emergency")
+                       else f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
     st.caption(" · ".join(details))
     access = st.session_state.dispatch_access
     reason = issue_blocker(plan, access)
     if reason:
         st.warning(reason)
+    elif plan.get("emergency"):
+        cause = (f"预报显示当前小时可达到 {weather['trigger']:g} m/s 的调度触发值。" if "trigger" in weather
+                 else "录入的预警影响时段已开始。")
+        st.warning(f"{cause}任务按各班组可用工时安排。{EMERGENCY_NOTE}")
+        st.caption(f"[北京市大风预警防御指引]({WIND_GUIDANCE})")
+        if weather.get("end"):
+            watch_wind_window(plan, access)
     elif not plan["historical"] and weather.get("first_wind"):
         watch_wind_window(plan, access)
     show_coverage(plan)
@@ -818,7 +861,10 @@ def show_result(plan, catalog):
     elif plan["ranked"] and not plan["assigned"] and not reason:
         st.warning("当前工时与出发地条件下没有排入的任务，可调整班组资源或范围。")
     if plan["window"] is not None:
-        st.caption(f"风前窗口约 {plan['window']} 分钟。各班组按这个窗口和自身可用工时中较短的一项排程。")
+        if plan.get("emergency"):
+            st.caption("预计到达时间以现场确认后的出发时刻为起点。")
+        else:
+            st.caption(f"风前窗口约 {plan['window']} 分钟。各班组按这个窗口和自身可用工时中较短的一项排程。")
     view = st.radio("结果视图", [OVERVIEW, WIND, TIMELINE, COMPARE, STATIONS, REVIEW, PHONE],
                     horizontal=True, key="result_view", label_visibility="collapsed")
     if view == WIND:
@@ -827,6 +873,7 @@ def show_result(plan, catalog):
         show_timeline(plan, map_widget)
     elif view == COMPARE:
         show_route_comparison(plan, blocked=bool(reason))
+        show_dispatch_brief(plan)
     elif view == STATIONS:
         show_stop_details(plan, catalog["filings"])
     elif view == REVIEW:
@@ -834,6 +881,7 @@ def show_result(plan, catalog):
     elif view == PHONE:
         show_phone_dispatch(plan)
     else:
+        show_dispatch_brief(plan)
         show_roster(plan, blocked=bool(reason))
 
 
@@ -989,6 +1037,8 @@ def show_mobile(token, segments):
     st.caption(f"{crew_label(crew)} · 已回传 {len(progress)} / {len(crew['stops'])} 段")
     if plan.get("simulated") or plan["historical"]:
         st.info("当前任务用于演练。")
+    elif plan.get("emergency"):
+        st.warning(f"应急响应 · {EMERGENCY_NOTE}")
     stops = {stop["id"]: stop for stop in crew["stops"]}
     ids = list(stops)
     next_pending = next((key for key in ids if key not in progress), ids[0])
@@ -1032,6 +1082,8 @@ def show_field(plan, segments):
         return
     if plan["historical"] or plan.get("simulated"):
         st.info("这份计划用于演练，登记内容随本轮回执导出。")
+    elif plan.get("emergency"):
+        st.warning(f"应急响应 · {EMERGENCY_NOTE}")
     teams = {crew["id"]: crew for crew in plan["crews"] if crew["stops"]}
     if not teams:
         st.info("这份计划暂未分派路段。")
@@ -1049,9 +1101,10 @@ def show_field(plan, segments):
 st.set_page_config(page_title="风来之前 · 丰台行道树巡检", layout="wide")
 map_widget = st.components.v2.component(
     "fengtai_field_map",
-    html='<div class="fengtai-departure-map" aria-label="巡检地图"></div><p class="fengtai-map-status" role="status">正在加载地图…</p>',
+    html='<div class="fengtai-map-frame" aria-label="巡检地图"></div><p class="fengtai-map-status" role="status">正在加载地图…</p>',
     css=(ROOT / "static/leaflet/leaflet.css").read_text(encoding="utf-8") + "\n" +
-        ".fengtai-departure-map{height:330px;border-radius:10px;background:#e5ece6;position:relative;z-index:0}"
+        ".fengtai-map-frame{height:clamp(310px,45vw,480px);border:1px solid #b7cdca;border-radius:8px;overflow:hidden;background:#dae9e6}"
+        ".fengtai-departure-map{width:100%;height:100%;background:#dae9e6;position:relative;z-index:0}"
         ".fengtai-map-pick,.fengtai-map-pick .leaflet-interactive{cursor:crosshair}"
         ".fengtai-map-status{margin:.4rem 0;font-size:.85rem;color:#475e51}",
     js=(ROOT / "static/leaflet/leaflet.js").read_text(encoding="utf-8") + "\n" +

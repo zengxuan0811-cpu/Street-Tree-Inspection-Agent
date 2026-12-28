@@ -188,7 +188,7 @@ def rank_roads(roads, observed, density, filings, tree_features, feedback, weath
             task["first_wind"] = first
         if provided is not None:
             task["score"] = provided[road_id]["优先分"]
-            task["level"] = provided[road_id]["优先级"]
+            task["level"] = str(provided[road_id]["优先级"] or "未分档").strip() or "未分档"
         else:
             score = task["score"]
             task["level"] = "优先" if score >= 50 else "较高" if score >= 30 else "常规"

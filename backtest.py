@@ -8,14 +8,13 @@ from dispatch import allocate, distance, historical_evidence, rank_roads, scoped
 def review_plans(plan, ranked):
     crews = plan["crews"]
     # Both methods use the same roads, travel estimates, resources and allocator.
-    baseline = sorted(ranked, key=lambda task: (
-        -len(task["filings"]),
-        min(distance(crew["start"]["lat"], crew["start"]["lng"], task["road"]["lat"], task["road"]["lng"]) for crew in crews),
-        task["id"],
-    ))
+    near = {task["id"]: min(distance(crew["start"]["lat"], crew["start"]["lng"], task["road"]["lat"], task["road"]["lng"])
+                            for crew in crews) for task in ranked}
+    baseline = sorted(ranked, key=lambda task: (-len(task["filings"]), near[task["id"]], task["id"]))
+    multivariate = sorted(ranked, key=lambda task: (-task["score"], near[task["id"]], task["id"]))
     args = crews, plan["maximum"], plan["window"], plan["return_to_base"]
     out = {}
-    for name, order in (("历史工单数排序", baseline), ("多源风险排序", ranked)):
+    for name, order in (("历史工单数排序", baseline), ("多源风险排序", multivariate)):
         assigned, _ = allocate(order, *args)
         out[name] = ({task["id"]: task["finish"] for crew in assigned for task in crew["stops"]},
                      {task["id"]: rank for rank, task in enumerate(order, 1)})
