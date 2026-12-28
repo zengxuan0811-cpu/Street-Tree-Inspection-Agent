@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image
 
+from briefing import brief_page, fact, receipt_brief, route_diagram
 from dispatch import RECENT_STATES
 
 
@@ -36,34 +37,55 @@ def map_link(lat, lng):
 
 
 def crew_sheet(plan, crew):
-    route = route_for(crew, plan["return_to_base"])
-    sequence = " → ".join(escape(point["label"]) for point in route)
-    rows = []
-    for index, stop in enumerate(crew["stops"], 1):
-        road = stop["road"]
-        items = "".join(f"<li>{escape(check)}</li>" for check in stop["checks"])
-        location = f"{road['lng']:.6f}°E，{road['lat']:.6f}°N"
-        rows.append(f"<tr><td>{index}</td><td><strong>{escape(road['map_name'])}</strong><br>"
-                    f"{escape(road['range'] or '')}<br>{escape(stop['id'])}<br>"
-                    f"<a href=\"{map_link(road['lat'], road['lng'])}\">{location}</a></td>"
-                    f"<td>{clock(plan, stop['arrival'])}<br>检查约 {stop['inspection']} 分钟</td>"
-                    f"<td><ul>{items}</ul><p>{escape('；'.join(stop['evidence']))}</p></td></tr>")
-    used = crew["used"] + crew["return_minutes"]
+    stops = crew["stops"]
+    start = crew["start"]
+    back = plan["return_to_base"]
+    elapsed = crew["used"] + crew["return_minutes"]
     mode = "历史推演" if plan["historical"] else "风前部署"
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{escape(crew['name'])} · 巡检任务单</title>
-<style>body{{font:16px/1.6 system-ui,sans-serif;color:#25382d;margin:2rem auto;max-width:1050px;padding:0 1rem}}
-h1{{font-family:serif}}table{{width:100%;border-collapse:collapse}}td,th{{padding:.65rem;border:1px solid #cbd5c9;text-align:left;vertical-align:top}}
-th{{background:#e5ede4}}ul{{margin:0;padding-left:1.3rem}}p{{margin:.4rem 0}}@media print{{tr{{break-inside:avoid}}button{{display:none}}}}</style>
-<h1>{escape(crew['name'])} · 巡检任务单</h1>
-<p>{mode} · {escape(plan['area'])} · {escape(plan['weather']['title'])} · 计划 {plan['id']}</p>
-<p>出发 {clock(plan)} · 可排 {crew['budget']} 分钟 · 预计占用 {used} 分钟 · {len(crew['stops'])} 处</p>
-<p>访问路线　{sequence}</p>
-<p>到达时间按路段距离及队伍速度估算。请现场核对道路通行与作业条件。</p>
-<table><thead><tr><th>顺序</th><th>地点与路段</th><th>预计抵达（北京时间）</th><th>检查事项及依据</th></tr></thead><tbody>{''.join(rows)}</tbody></table>
-{'<p>本班组暂无可分配路段。</p>' if not rows else ''}
-<button onclick="window.print()">打印 / 保存 PDF</button></html>"""
+    title = f"{crew['name']} · 巡检简报"
+    context = f"{mode} · {plan['area']} · {clock(plan)}（北京时间）"
+    facts = (
+        ("出发地", start["name"]),
+        ("检查路段", f"{len(stops)} 段"),
+        ("预计占用 / 可排", f"{elapsed} / {crew['budget']} 分钟"),
+        ("预计返回" if back else "预计结束", clock(plan, elapsed)[11:] if stops else "—"),
+    )
+    summary = "".join(fact(*item) for item in facts)
+    weather = plan["weather"]
+    weather_lines = [weather["title"]]
+    if weather.get("max_gust_mps") is not None:
+        weather_lines.append(f"范围内阵风峰值 {weather['max_gust_mps']:.1f} m/s")
+    if weather.get("first_wind"):
+        weather_lines.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
+    note = f'<p class="weather-note">{escape(" · ".join(weather_lines))}</p>'
+    itinerary = [f'<li><time>{clock(plan)[11:]}</time>出发 · {escape(start["name"])}</li>']
+    cards = []
+    for index, stop in enumerate(stops, 1):
+        road = stop["road"]
+        arrival = clock(plan, stop["arrival"])[11:]
+        name = escape(road["map_name"])
+        itinerary.append(f'<li><time>{arrival}</time><a href="#stop-{index}">{index}. {name}</a></li>')
+        items = "".join(f"<li>{escape(check)}</li>" for check in stop["checks"])
+        location = f"{road['lng']:.5f}°E，{road['lat']:.5f}°N"
+        grade = escape(stop["level"] or "待复核")
+        cards.append(f'<article class="stop-card" id="stop-{index}"><div class="stop-top">'
+                     f'<h3>{index}. {name}</h3><strong class="status">{grade}</strong></div>'
+                     f'<p class="meta">预计到达 {arrival} · 检查 {stop["inspection"]} 分钟 · {escape(road["range"] or "")}</p>'
+                     f'<p><a class="map-link" href="{map_link(road["lat"], road["lng"])}">打开点位地图 · {location}</a></p>'
+                     f'<ul>{items}</ul><p class="evidence">{escape(" · ".join(stop["evidence"]))}</p></article>')
+    if back and stops:
+        itinerary.append(f'<li><time>{clock(plan, elapsed)[11:]}</time>返回出发地</li>')
+    if stops:
+        diagram = route_diagram(route_for(crew, back), stops)
+        body = (f'<h2>访问顺序</h2><div class="route-layout"><figure>{diagram}'
+                f'<figcaption>实线为目标路段，虚线为站点访问顺序。</figcaption></figure>'
+                f'<ol class="itinerary">{"".join(itinerary)}</ol></div>'
+                f'<h2>逐站检查</h2>{"".join(cards)}')
+    else:
+        body = "<p>本班组暂无可分配路段。</p>"
+    foot = (f'<p class="footnote">计划 {escape(plan["id"])} · 到达时间按代表点距离与班组速度估算。'
+            f'出发前请核对通行路线和现场作业条件。</p>')
+    return brief_page(title, context, summary, note + body + foot)
 
 
 def crew_package(plan, crew):
@@ -115,6 +137,7 @@ def field_archive(plan, entries):
                       row["location"], row["note"], "、".join(photos)]
             writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in fields])
         archive.writestr("现场回执.csv", table.getvalue().encode("utf-8-sig"))
+        archive.writestr("现场回执.html", receipt_brief(plan, records))
         archive.writestr("records.json", json.dumps({"version": 1, "plan": plan["id"],
                                                    "historical": plan["historical"], "entries": records}, ensure_ascii=False))
     return output.getvalue()

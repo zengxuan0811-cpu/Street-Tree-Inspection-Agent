@@ -14,8 +14,8 @@ from zipfile import BadZipFile
 import requests
 import streamlit as st
 
-from dispatch import FILING_ID, RECENT_STATES, allocate, historical_evidence, rank_roads, scoped_roads
-from forecast import forecast_points, forecast_summary, get_hourly
+from dispatch import FILING_ID, RECENT_STATES, allocate, historical_evidence, match_forecasts, rank_roads, scoped_roads
+from forecast import forecast_points, forecast_samples, get_hourly
 from paperwork import archive_observations, clock, crew_package, crew_sheet, field_archive, parse_crew_package, photo_type, route_for
 from route_review import adopt_route, coverage, minutes_used, reorder_crew, supplemental_routes
 
@@ -48,7 +48,8 @@ def datasets():
 
 
 @st.cache_data(ttl=900, max_entries=24, show_spinner=False)
-def hourly_forecast(points, hours):
+def hourly_forecast(points, hours, forecast_hour):
+    # The cache rolls over at the next hour as well as at its time limit.
     return get_hourly(points, hours), now_beijing()
 
 
@@ -188,7 +189,7 @@ def live_inputs():
                                format_func=lambda value: f"未来 {value} 小时", key="cfg_hours")
         threshold = right.number_input("用于调度的阵风触发值（m/s）", 5.0, 40.0,
                                        saved_input("cfg_trigger", 13.9), 0.5, key="cfg_trigger")
-        st.caption("按 Open-Meteo 小时预报筛查预计达到触发值的区域。触发值可按项目方案调整，正式预警请按公告录入。")
+        st.caption("按 Open-Meteo 网格的逐小时阵风筛查路段。达到触发值的时段和预报缺口会在结果页列出。")
         return {"title": "在线阵风预报", "source": "Open-Meteo", "hours": hours,
                 "trigger": threshold, "level": ""}, []
 
@@ -282,14 +283,20 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
         raise ValueError("所选影响范围内没有可用的丰台区路段，请调整范围。")
     score_source = "历史备案与路段证据重新筛查" if historical else "历史备案、树木线索与本轮天气重新筛查"
     window = None
+    profiles = None
     if not historical and "trigger" in weather:
         points = forecast_points(roads)
-        raw, fetched = hourly_forecast(points, weather["hours"])
-        samples, first = forecast_summary(raw, points, at, weather["trigger"])
-        if not samples:
+        raw, fetched = hourly_forecast(points, weather["hours"], at.replace(minute=0))
+        samples = forecast_samples(raw, points, at, weather["hours"], weather["trigger"])
+        profiles = match_forecasts(roads, samples)
+        peak_values = [cell["gust"] for cell in samples if cell.get("road_count") and cell["gust"] is not None]
+        if not peak_values:
             raise ValueError("在线预报未返回可用的阵风数据。可尝试录入正式预警。")
-        weather.update(samples=samples, first_wind=first, fetched=fetched,
-                       max_gust_mps=max(sample["gust"] for sample in samples))
+        affected_hours = [cell["first_wind"] for cell in samples if cell.get("road_count") and cell["first_wind"]]
+        weather.update(samples=samples, first_wind=min(affected_hours, default=None), fetched=fetched,
+                       max_gust_mps=max(peak_values), evaluated_at=at,
+                       uncertain_roads=sum(bool(cell["missing_hours"]) for cell in profiles.values()))
+        score_source = "路段证据 · 阵风峰值 · 最早达标时段 · 达标小时数"
     if not historical and weather.get("first_wind"):
         window = max(0, int((weather["first_wind"] - at).total_seconds() // 60))
 
@@ -306,7 +313,7 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
         # The tree summaries come from the supplied May 2024 ranking snapshot.
         trees = {}
     findings = {} if historical else st.session_state.observations
-    ranked = rank_roads(roads, observed, density, filings, trees, findings, weather, source)
+    ranked = rank_roads(roads, observed, density, filings, trees, findings, weather, source, profiles)
     crews, unassigned = allocate(ranked, teams, maximum, window, back)
     return {"id": uuid4().hex[:10], "at": at, "area": area, "weather": weather, "count": len(roads), "maximum": maximum,
             "evidence_count": unique, "ranked": ranked, "crews": crews, "unassigned": unassigned,
@@ -416,7 +423,7 @@ def dispatch_board(catalog, ranking, trees, places):
             open_result(plan)
 
 
-OVERVIEW, COMPARE, STATIONS = "计划总览", "路线对照", "逐站明细"
+OVERVIEW, WIND, COMPARE, STATIONS = "计划总览", "风况与风险", "路线对照", "逐站明细"
 
 
 def open_crew_view(view, crew_id):
@@ -470,6 +477,92 @@ def show_coverage(plan):
     if stats["total"]:
         st.caption(f"已排入任务单的 {level} 路段 ÷ 本次筛选后的全部 {level} 路段。现场完成情况见「现场回执」。")
     st.write(f"本批已排 **{stats['count']} 段** · 班组工时合计 **{stats['used']} / {stats['available']} 分钟**")
+
+
+def show_first_checks(plan):
+    assigned = {stop["id"]: crew for crew in plan["crews"] for stop in crew["stops"]}
+    top = [task for task in plan["ranked"] if task["id"] in assigned][:3]
+    if not top:
+        return
+    st.subheader("本批优先检查")
+    cards = []
+    for task in top:
+        crew = assigned[task["id"]]
+        timing = f" · 预计 {task['first_wind']:%m-%d %H:%M} 起有达标时段" if task.get("first_wind") else ""
+        line = f"{crew_label(crew)} · {task['level']}{timing}"
+        cards.append(f'<article class="priority-road"><h3>{escape(task["road"]["map_name"])}</h3>'
+                     f'<p class="priority-meta">{escape(line)}</p><p>{escape(task["checks"][0])}</p></article>')
+    st.html(f'<div class="priority-roads">{"".join(cards)}</div>')
+
+
+def show_wind_chart(cells, trigger):
+    hours = {}
+    for cell in cells:
+        for end, gust in cell["intervals"]:
+            hours.setdefault(end, []).append(gust)
+    rows = [{"时段结束": end.strftime("%m-%d %H:%M"), "最高阵风": max(gusts), "最低阵风": min(gusts),
+             "有数据的格点": len(gusts)} for end, gusts in sorted(hours.items())]
+    if not rows:
+        return
+    labels = [row["时段结束"] for row in rows]
+    tooltips = [{"field": "时段结束", "type": "ordinal", "title": "北京时间 · 小时结束"},
+                {"field": "最高阵风", "type": "quantitative", "format": ".1f"},
+                {"field": "最低阵风", "type": "quantitative", "format": ".1f"},
+                {"field": "有数据的格点", "type": "quantitative"}]
+    x_axis = {"field": "时段结束", "type": "ordinal", "sort": labels,
+              "axis": {"values": labels[::max(1, len(labels) // 6)], "labelAngle": 0, "title": "北京时间 · 小时结束"}}
+    y_axis = {"field": "最高阵风", "type": "quantitative", "title": "阵风（m/s）"}
+    spec = {"height": 250, "layer": [
+        {"mark": {"type": "area", "color": "#a4bfa6", "opacity": .48},
+         "encoding": {"x": x_axis, "y": y_axis, "y2": {"field": "最低阵风"}}},
+        {"mark": {"type": "line", "color": "#3c664f", "point": True},
+         "encoding": {"x": x_axis, "y": y_axis, "tooltip": tooltips}},
+        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#a26246", "strokeDash": [6, 5]},
+         "encoding": {"y": {"field": "触发值", "type": "quantitative"}}},
+    ]}
+    st.vega_lite_chart(rows, spec, width="stretch", theme=None)
+    st.caption(f"绿线为当小时格点最高阵风，浅绿带为有数据格点的高低范围，虚线为 {trigger:g} m/s 触发值。")
+
+
+def show_wind_risk(plan):
+    weather = plan["weather"]
+    st.subheader("风况与风险")
+    cells = [cell for cell in weather.get("samples", []) if cell.get("road_count")]
+    if cells:
+        cols = st.columns(3)
+        cols[0].metric("预计达标路段", f"{len(plan['ranked']):,}")
+        cols[1].metric("预报不完整路段", f"{weather['uncertain_roads']:,}")
+        cols[2].metric("已知最早达标时段", weather["first_wind"].strftime("%m-%d %H:%M") if weather["first_wind"] else "未见达标")
+        st.write(f"**逐小时阵风 · 未来 {weather['hours']} 小时**")
+        show_wind_chart(cells, weather["trigger"])
+        points = []
+        rows = []
+        for cell in cells:
+            earliest = cell["first_wind"]
+            state = "预报不完整" if cell["missing_hours"] else "预计达标" if earliest else "未见达标"
+            peak = f"{cell['gust']:.1f} m/s" if cell["gust"] is not None else "缺测"
+            label = f"{cell['sample_road']}附近 · {state} · {peak}"
+            tone = "missing" if cell["missing_hours"] else "active" if earliest else "quiet"
+            points.append({"lat": cell["lat"], "lng": cell["lng"], "label": label, "tone": tone})
+            rows.append({"格点代表路段": cell["sample_road"], "匹配路段数": cell["road_count"], "状态": state,
+                         "已知峰值": peak, "最早时段起点": earliest.strftime("%m-%d %H:%M") if earliest else "—",
+                         "达标小时区间": cell["hit_hours"], "缺测小时区间": cell["missing_hours"]})
+        with st.expander("查看预报格点和覆盖路段"):
+            map_widget(key=f"weather_{plan['id']}", data={"readonly": True, "forecast": points, "selected": points[0]})
+            st.dataframe(rows, hide_index=True, width="stretch")
+        st.caption("地图点位是预报格点中心。阵风值表示一个小时区间内的最大值，不能精确到某一分钟。"
+                   "系统优先查较早达标、达标小时较多且有现场或历史风险证据的路段。")
+    else:
+        st.write(f"**{weather['title']}** · {weather['source']}")
+        st.caption("本轮使用公告或历史记录所载的区域天气信息。")
+    if plan["ranked"]:
+        st.write("**优先巡检路段**")
+        assigned = {task["id"] for crew in plan["crews"] for task in crew["stops"]}
+        st.dataframe([{"路段": task["road"]["map_name"], "巡检优先级": task["level"],
+                       "峰值阵风（m/s）": task["gust"], "主要检查事项": task["checks"][0],
+                       "安排": "已排" if task["id"] in assigned else "候补"}
+                      for task in plan["ranked"][:12]], hide_index=True, width="stretch")
+        st.caption("这里显示排序前 12 段。完整清单在「计划总览」的候补路段中。")
 
 
 def show_route_comparison(plan, blocked):
@@ -585,7 +678,9 @@ def watch_wind_window(plan, access):
 
 
 def show_roster(plan, blocked):
+    show_first_checks(plan)
     st.subheader("各班组任务单")
+    st.caption("任务单含线路示意和逐站检查卡。下载后可在手机上打开，也可打印或保存为 PDF。")
     access = st.session_state.dispatch_access
     for i, crew in enumerate(plan["crews"]):
         if i % 2 == 0:
@@ -595,6 +690,9 @@ def show_roster(plan, blocked):
             st.write(f"{crew['start']['name']}出发 · {len(crew['stops'])} 段 · {minutes_used(crew)} / {crew['budget']} 分钟")
             if crew["id"] in plan.get("route_baselines", {}):
                 st.caption("已采用调整后的路线")
+            if crew["stops"]:
+                first = crew["stops"][0]
+                st.caption(f"首站 {first['road']['map_name']} · 预计 {clock(plan, first['arrival'])[11:]} 抵达")
             st.download_button(f"下载{crew['name']}任务单", data=partial(dispatch_download, crew_sheet, plan, crew, access),
                                file_name=f"{crew['id']}-{plan['id']}-巡检任务单.html", mime="text/html",
                                key=f"sheet_{crew['id']}", type="primary", on_click="ignore", disabled=blocked, width="stretch")
@@ -631,7 +729,7 @@ def show_result(plan, filings):
     if weather.get("max_gust_mps") is not None:
         details.append(f"范围内预报峰值 {weather['max_gust_mps']:.1f} m/s")
     if weather.get("fetched"):
-        details.append(f"获取 {weather['fetched']:%m-%d %H:%M} · {len(weather['samples'])} 个采样点")
+        details.append(f"获取 {weather['fetched']:%m-%d %H:%M} · {len(weather['samples'])} 个预报格点")
     if weather.get("first_wind"):
         details.append(f"预计风前窗口至 {weather['first_wind']:%m-%d %H:%M}")
     st.caption(" · ".join(details))
@@ -642,14 +740,18 @@ def show_result(plan, filings):
     elif not plan["historical"] and weather.get("first_wind"):
         watch_wind_window(plan, access)
     show_coverage(plan)
-    if not plan["ranked"]:
+    if weather.get("uncertain_roads"):
+        st.warning(f"{weather['uncertain_roads']:,} 段路的预报小时不完整，已排除自动派单。可核对正式预警后重新筛查。")
+    if not plan["ranked"] and not weather.get("uncertain_roads"):
         st.info("本范围内尚未发现达到触发值的路段。" if "trigger" in weather else "这个范围没有符合本次历史条件的排序记录。")
-    elif not plan["assigned"] and not reason:
+    elif plan["ranked"] and not plan["assigned"] and not reason:
         st.warning("当前工时与出发地条件下没有排入的任务，可调整班组资源或范围。")
     if plan["window"] is not None:
         st.caption(f"风前窗口约 {plan['window']} 分钟。各班组按这个窗口和自身可用工时中较短的一项排程。")
-    view = st.radio("结果视图", [OVERVIEW, COMPARE, STATIONS], horizontal=True, key="result_view", label_visibility="collapsed")
-    if view == COMPARE:
+    view = st.radio("结果视图", [OVERVIEW, WIND, COMPARE, STATIONS], horizontal=True, key="result_view", label_visibility="collapsed")
+    if view == WIND:
+        show_wind_risk(plan)
+    elif view == COMPARE:
         show_route_comparison(plan, blocked=bool(reason))
     elif view == STATIONS:
         show_stop_details(plan, filings)
@@ -680,7 +782,7 @@ def save_field(plan, road_id, road, crew, status, location, note, photos, keep_p
 
 def show_field(plan, segments):
     st.title("现场回执")
-    st.caption("在当前会话填写状态和照片。下载 ZIP 后可留档，其中包含回执表和原始照片。")
+    st.caption("先选路段，再登记结论和照片。归档 ZIP 中有可浏览的回执、表格和原始照片，离开前可下载留档。")
     with st.expander("在另一台设备打开班组任务", expanded=not plan):
         package = st.file_uploader("上传调度员发送的班组交接 JSON", type=["json"], key="crew_package")
         if st.button("打开班组任务", disabled=not package):

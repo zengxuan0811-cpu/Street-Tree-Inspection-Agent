@@ -15,6 +15,11 @@
 .desk-card img { width: clamp(3.6rem, 7.5vw, 5.4rem); height: auto; object-fit: contain; mix-blend-mode: darken; }
 .desk-card h2 { font-size: 1.1rem; color: #263c2b; margin: 0 0 .35rem; padding: 0; }
 .desk-card p { margin: 0; color: #515d4d; font-size: .83rem; line-height: 1.45; }
+.priority-roads { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; margin-bottom: .65rem; }
+.priority-road { border: 1px solid #d5dacb; border-top: 3px solid #769177; padding: .8rem .85rem; background: #f2f4e9; }
+.priority-road h3 { color: #293e2c; font-size: 1.07rem; padding: 0; margin: 0 0 .35rem; }
+.priority-road p { color: #34463a; font-size: .86rem; line-height: 1.55; margin: 0; }
+.priority-road .priority-meta { color: #77513e; font-size: .78rem; margin-bottom: .45rem; }
 [data-testid="stMetric"] { border-top: 1px solid #a9af9a; padding: .6rem .08rem .2rem; }
 [data-testid="stMetricValue"] { color: #31523d; }
 .road-evidence { margin: 0 0 .45rem; }
@@ -33,5 +38,6 @@
   .wind-intro { padding: .9rem .25rem 0; }
   .wind-hero img { height: 12.5rem; }
   .desk-card { min-height: 0; }
+  .priority-roads { grid-template-columns: 1fr; gap: .45rem; }
 }
 @media(max-width: 355px) { .wind-hero h1 { font-size: 2rem; } }

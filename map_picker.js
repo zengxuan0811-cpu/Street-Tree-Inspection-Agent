@@ -77,6 +77,12 @@ export default function ({ parentElement, data, setStateValue }) {
 
     if (data.readonly) {
       const feature = leaflet.featureGroup().addTo(map);
+      const tones = { active: "#a64c34", quiet: "#63816b", missing: "#bb8d42" };
+      for (const forecast of data.forecast ?? []) {
+        leaflet.circleMarker([forecast.lat, forecast.lng], {
+          radius: 8, color: "white", weight: 2, fillOpacity: .92, fillColor: tones[forecast.tone],
+        }).bindTooltip(textLabel(forecast.label)).addTo(feature);
+      }
       for (const road of data.segments ?? []) {
         leaflet.geoJSON(road, { style: { color: "#a64c34", weight: 4, opacity: 0.9 } }).addTo(feature);
       }
@@ -98,7 +104,8 @@ export default function ({ parentElement, data, setStateValue }) {
           fillColor: index === 0 ? "#2c6153" : "#ac583d" }).bindTooltip(textLabel(label)).addTo(feature);
       }
       pendingBounds = feature.getBounds();
-      message.textContent = "实线为目标路段，虚线为班组访问顺序。";
+      message.textContent = data.forecast?.length ? "砖红为预计达标，绿色为未见达标，黄褐色为预报不完整。"
+        : "实线为目标路段，虚线为班组访问顺序。";
     } else {
       if (selected) mark(selected.lat, selected.lng);
       else message.textContent = data.hint || "在地图上点选位置，选中的坐标会显示在下方。";

@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import asin, ceil, cos, log1p, radians, sin, sqrt
 
 
@@ -86,11 +86,14 @@ def historical_evidence(roads, filings, cutoff):
     return observed, density, len(links)
 
 
-def weather_for(road, weather):
-    samples = weather.get("samples") or []
-    if samples:
-        return min(samples, key=lambda cell: distance(road["lat"], road["lng"], cell["lat"], cell["lng"]))["gust"]
-    return weather.get("max_gust_mps")
+def match_forecasts(roads, samples):
+    matches = {}
+    for road_id, road in roads.items():
+        cell = min(samples, key=lambda item: distance(road["lat"], road["lng"], item["lat"], item["lng"]))
+        matches[road_id] = cell
+        cell["road_count"] = cell.get("road_count", 0) + 1
+        cell.setdefault("sample_road", road["name"] or road["map_name"])
+    return matches
 
 
 def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
@@ -160,17 +163,29 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
             "evidence": evidence, "sources": dict(sources), "filings": refs, "inspection": minutes, "gust": gust}
 
 
-def rank_roads(roads, observed, density, filings, tree_features, feedback, weather, provided=None):
+def rank_roads(roads, observed, density, filings, tree_features, feedback, weather, provided=None, profiles=None):
     ranked = []
     for road_id in (provided if provided is not None else roads):
         if road_id not in roads:
             continue
         road = roads[road_id]
-        gust = weather_for(road, weather)
-        if weather.get("trigger") is not None and (gust is None or gust < weather["trigger"]):
+        profile = profiles[road_id] if profiles is not None else None
+        if profile is not None and (profile["missing_hours"] or not profile["first_wind"]):
             continue
+        gust = profile["gust"] if profile is not None else weather.get("max_gust_mps")
         task = score_road(road_id, road, observed.get(road_id, []), filings, tree_features.get(road_id, {}),
                           feedback.get(road_id), gust, weather["level"], density)
+        if profile is not None:
+            first = profile["first_wind"]
+            lead = max(0, (first - weather["evaluated_at"]).total_seconds() / 3600)
+            urgency = max(0, 6 - lead) + min(4, (profile["hit_hours"] - 1) * 1.25)
+            task["score"] = round(min(100, task["score"] + urgency), 1)
+            peak_start = profile["peak_end"] - timedelta(hours=1)
+            detail = (f"预计 {first:%m-%d %H:%M} 起有达标时段 · 共 {profile['hit_hours']} 个小时区间"
+                      f" · 峰值小时 {peak_start:%m-%d %H:%M}–{profile['peak_end']:%H:%M}")
+            task["evidence"].append(detail)
+            task["sources"]["气象预报"].append((detail, "较早达标、达标小时更多的路段提高巡检优先级。"))
+            task["first_wind"] = first
         if provided is not None:
             task["score"] = provided[road_id]["优先分"]
             task["level"] = provided[road_id]["优先级"]
@@ -178,7 +193,7 @@ def rank_roads(roads, observed, density, filings, tree_features, feedback, weath
             score = task["score"]
             task["level"] = "优先" if score >= 50 else "较高" if score >= 30 else "常规"
         ranked.append(task)
-    return sorted(ranked, key=lambda task: (-task["score"], task["id"]))
+    return sorted(ranked, key=lambda task: (-task["score"], task.get("first_wind", datetime.max), task["id"]))
 
 
 def planned_leg(start, end, speed):
