@@ -3,7 +3,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from dispatch import score_road
 from map_layers import layer_geometry
+from paperwork import crew_package, parse_crew_package
+from patrol_progress import map_progress, station_receipts
 from patrol_monitor import imminent_example, map_overview, monitor_snapshot
 from patrol_records import Ledger, import_records, status_observations
 
@@ -46,6 +49,16 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor_snapshot(ROADS, [], POINTS, AT, AT, 24, 13.9)["stage"], "unavailable")
 
 
+    def test_quarter_hour_trend_does_not_create_earlier_dispatch_window(self):
+        weather = imminent_example(POINTS, AT, 24)
+        weather[1]["minutely_15"]["wind_gusts_10m"][0] = 26.0
+        outcome = monitor_snapshot(ROADS, weather, POINTS, AT, AT, 24, 13.9)
+        self.assertTrue(outcome["has_trend"])
+        self.assertEqual(outcome["cells"][1]["trend"][0], (AT.replace(minute=15), 26.0))
+        self.assertEqual(outcome["expected"], AT.replace(hour=9, minute=0))
+        self.assertEqual(outcome["stage"], "alert")
+
+
 class RecordsTests(unittest.TestCase):
     def test_same_road_different_tree_keeps_unresolved_record(self):
         source = ("路段ID,树号,记录时间,检查结论,检查事项\n"
@@ -67,11 +80,48 @@ class RecordsTests(unittest.TestCase):
                      "location": "树池", "note": "风前待复查", "time": AT.isoformat(), "photos": [("jpg", b"fixture")]}
             self.assertTrue(phone.store_field("assigned", {"id": "p"}, check))
             self.assertEqual(operator.records("different"), [])
+            self.assertEqual(len(operator.plan_records("assigned", "p")), 1)
+            self.assertEqual(operator.plan_records("different", "p"), [])
+            self.assertEqual(operator.plan_records("assigned", "other-plan"), [])
             record, = operator.records("assigned")
             self.assertEqual(record["tree_id"], "T-02")
             self.assertEqual(operator.images("assigned", record["id"]), check["photos"])
             self.assertEqual(operator.records("assigned", before=AT - timedelta(minutes=1)), [])
             self.assertIn("east", status_observations(operator.records("assigned")))
+
+    def test_road_status_keeps_another_trees_unresolved_hazard(self):
+        earlier, later = AT.isoformat(), (AT + timedelta(minutes=3)).isoformat()
+        phone_rows = [
+            {"road_id": "east", "tree_id": "A-01", "status": "发现隐患", "time": earlier, "photo_count": 1},
+            {"road_id": "east", "tree_id": "A-02", "status": "正常", "time": later},
+        ]
+        report = station_receipts([], [], phone_rows)
+        self.assertEqual(report["east"]["status"], "发现隐患")
+        crew = {"id": "team_1", "name": "巡检一班", "start": {"name": "出发点", "lat": 39.85, "lng": 116.3},
+                "stops": [{"id": "east", "road": ROADS["east"], "arrival": 7, "inspection": 10, "checks": ["核对树冠"]},
+                          {"id": "west", "road": ROADS["west"], "arrival": 23, "inspection": 12, "checks": ["核对树干"]}]}
+        plan = {"crews": [crew], "return_to_base": False, "id": "ced411bb0a",
+                "historical": False, "at": AT.replace(hour=23, minute=52)}
+        _, stops, summary = map_progress(plan, report)
+        self.assertEqual([item["tone"] for item in stops], ["hazard", "pending"])
+        self.assertIn("1 张照片", stops[0]["details"])
+        self.assertEqual(summary[0]["reported"], 1)
+        parsed = parse_crew_package(crew_package(plan, crew).encode(), ROADS)["crews"][0]["stops"]
+        self.assertEqual([stop["eta"] for stop in parsed], ["23:59", "10-01 00:15"])
+        self.assertEqual([stop["inspection"] for stop in parsed], [10, 12])
+
+    def test_tree_specific_observations_lead_each_inspection(self):
+        rows = [
+            {"road_id": "east", "tree_id": "A-01", "status": "发现隐患",
+             "note": "树冠有断枝，未见根盘异常", "time": AT.isoformat()},
+            {"road_id": "east", "tree_id": "A-02", "status": "需要复查",
+             "note": "东北侧树干旧伤开裂", "time": AT.isoformat()},
+        ]
+        findings = status_observations(rows)
+        result = score_road("east", ROADS["east"], [], {}, {}, findings["east"], None, "", {})
+        self.assertIn("树号 A-01，优先复查树冠", result["checks"][0])
+        self.assertIn("树号 A-02，优先复查树干", result["checks"][1])
+        self.assertNotIn("优先复查根盘", result["checks"][0])
 
     def test_completed_incident_can_count_in_archive_without_routing_to_an_unknown_road(self):
         source = ("备案号,OSM道路,处置地点,备案日期,事件类别,处置方式\n"

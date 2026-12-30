@@ -1,4 +1,4 @@
-"""Read an hourly wind forecast for the selected part of Fengtai."""
+"""Read gust planning intervals and a separate quarter-hour trend for Fengtai."""
 
 from datetime import datetime, timedelta
 from math import cos, isfinite, radians
@@ -7,6 +7,10 @@ import requests
 
 
 API = "https://api.open-meteo.com/v1/forecast"
+MONITOR_HOURS = 24
+TREND_MINUTES = 15
+HOUR = timedelta(hours=1)
+QUARTER_HOUR = timedelta(minutes=TREND_MINUTES)
 
 
 def pre_wind_window(first_wind, at):
@@ -37,45 +41,79 @@ def forecast_points(roads):
     return tuple(cells[key][1:] for key in sorted(cells))
 
 
-def get_hourly(points, hours):
-    response = requests.get(API, params={
+def _request_gusts(points, hours, trend):
+    params = {
         "latitude": ",".join(f"{lat:.4f}" for lat, _ in points),
         "longitude": ",".join(f"{lng:.4f}" for _, lng in points),
         "hourly": "wind_gusts_10m", "wind_speed_unit": "ms", "timezone": "Asia/Shanghai",
         "forecast_hours": hours + 2,
-    }, timeout=12)
+    }
+    if trend:
+        params.update(minutely_15="wind_gusts_10m", past_minutely_15=1,
+                      forecast_minutely_15=(hours + 2) * 4)
+    response = requests.get(API, params=params, timeout=9)
     response.raise_for_status()
     records = response.json()
     batch = records if isinstance(records, list) else [records]
-    if len(batch) != len(points):
+    if len(batch) != len(points) or not all(isinstance(record, dict) for record in batch):
         raise ValueError("采样点与预报返回的数量不一致。")
     return batch
 
 
+def get_hourly(points, hours):
+    return _request_gusts(points, hours, False)
+
+
+def get_gust_forecast(points, hours=MONITOR_HOURS):
+    try:
+        return _request_gusts(points, hours, True)
+    except requests.HTTPError as error:
+        if error.response is None or error.response.status_code not in (400, 422):
+            raise
+    return get_hourly(points, hours)
+
+
+def interval_ends(now, hours, step):
+    minute = int(step.total_seconds() // 60)
+    floor = now.replace(minute=now.minute // minute * minute, second=0, microsecond=0)
+    horizon = now + timedelta(hours=hours)
+    count = -(-(horizon - floor) // step)
+    return [floor + index * step for index in range(1, count + 1)]
+
+
+def merge_values(bucket, record, field, expected):
+    series = record.get(field) or {}
+    for stamp, gust in zip(series.get("time", []), series.get("wind_gusts_10m", [])):
+        if not isinstance(gust, (int, float)) or not isfinite(gust) or gust < 0:
+            continue
+        try:
+            end = datetime.fromisoformat(stamp)
+        except (ValueError, TypeError):
+            continue
+        if end in expected:
+            bucket[end] = max(bucket.get(end, 0), gust)
+
+
 def forecast_samples(raw, points, now, hours, trigger):
-    """Read the hour-ending values whose intervals overlap the requested horizon."""
-    hour = timedelta(hours=1)
-    expected = [now.replace(minute=0, second=0, microsecond=0) + i * hour
-                for i in range(1, hours + (2 if now.minute else 1))]
-    expected_times = set(expected)
+    """Only the underlying hourly maximum can set the operational wind window."""
+    expected = interval_ends(now, hours, HOUR)
+    expected_trend = interval_ends(now, hours, QUARTER_HOUR)
+    hour_set, trend_set = set(expected), set(expected_trend)
     grouped = {}
     for record, (latitude, longitude) in zip(raw, points):
         cell_lat, cell_lng = record.get("latitude"), record.get("longitude")
         cell = round(cell_lat if cell_lat is not None else latitude, 5), round(cell_lng if cell_lng is not None else longitude, 5)
-        values = grouped.setdefault(cell, {})
-        hourly = record.get("hourly") or {}
-        for end, gust in zip(hourly.get("time", []), hourly.get("wind_gusts_10m", [])):
-            if isinstance(gust, (int, float)) and isfinite(gust) and gust >= 0:
-                time = datetime.fromisoformat(end)
-                if time in expected_times:
-                    values[time] = max(values.get(time, 0), gust)
+        hourly, trend = grouped.setdefault(cell, ({}, {}))
+        merge_values(hourly, record, "hourly", hour_set)
+        merge_values(trend, record, "minutely_15", trend_set)
 
     samples = []
-    for (latitude, longitude), values in grouped.items():
+    for (latitude, longitude), (values, trend) in grouped.items():
         intervals = [(time, values[time]) for time in expected if time in values]
-        active = [end - hour for end, gust in intervals if gust >= trigger]
+        active = [end - HOUR for end, gust in intervals if gust >= trigger]
         peak_end, peak = max(intervals, key=lambda item: item[1], default=(None, None))
         samples.append({"lat": latitude, "lng": longitude, "gust": peak, "peak_end": peak_end,
                         "first_wind": min(active, default=None), "hit_hours": len(active),
-                        "missing_hours": len(expected) - len(intervals), "intervals": intervals})
+                        "missing_hours": len(expected) - len(intervals), "intervals": intervals,
+                        "trend": [(time, trend[time]) for time in expected_trend if time in trend]})
     return samples

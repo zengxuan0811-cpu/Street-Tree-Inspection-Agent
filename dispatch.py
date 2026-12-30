@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from math import asin, ceil, cos, log1p, radians, sin, sqrt
 
+from inspection_checks import check_at
+
 
 FILING_ID = re.compile(r"FT\d{4}-\d{3}\b", re.IGNORECASE)
 RECENT_STATES = ("正常", "发现隐患", "需要复查")
@@ -105,32 +107,41 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
         sources[source].append((detail, use))
 
     score = 0
+    focus = []
     if refs:
-        issues = "、".join(dict.fromkeys(str(filings[ref].get("issue") or "倒折") for ref in refs))
+        records = [filings[ref] for ref in refs]
+        issues = "、".join(dict.fromkeys(str(record.get("issue") or "异常") for record in records))
         add_evidence("历史工单", f"历史倒折候选 {len(refs)} 条 · {issues} · {'、'.join(refs)}",
-                     "先找历史处置位置，按原记录异常核对树身、根盘或树冠。")
-        if any(term in issues for term in ("倒伏", "倾斜", "根")):
-            checks.append("先核对历史处置点附近的树身倾斜、根盘位移和树池地面开裂。")
-        if any(term in issues for term in ("折", "枝", "冠", "断")):
-            checks.append("从安全点位观察历史处置点附近的树冠，记录枯枝、裂枝和悬挂枝所在侧。")
-        if not checks:
-            checks.append("核对历史处置点，记录树干裂口、根颈和树冠的可见异常。")
+                     "按原工单位置核对相关部位，并记录这次实际看到的异常。")
+        recent = max(records, key=lambda record: str(record.get("published_at") or ""))
+        place = str(recent.get("location") or "").strip()[:50]
+        location = f"在{place}的本路段范围内，" if place else "在本段历史处置点附近，"
+        check, parts = check_at(location, issues, "定位原记录位置，核对现存树木的异常并拍照。")
+        checks.append(check)
+        if parts:
+            focus.append(parts)
         score += 21 + 9 * log1p(len(refs))
     if field and field["status"] in RECENT_STATES[1:]:
         trees = field.get("tree_ids", [])
         source = field.get("source", "现场回执")
         detail = f"{'树号 ' + '、'.join(trees[:5]) + ' · ' if trees else ''}{field['status']} · {field['time'][:16].replace('T', ' ')}"
         add_evidence("历史巡检" if source == "导入台账" else "现场回执", detail,
-                     "先复核登记的树号、点位及问题。")
-        if field.get("tree_checks"):
-            for item in reversed(field["tree_checks"]):
-                label = f"树号 {item['tree_id']}" if item["tree_id"] else "登记点位"
-                context = " · ".join(x for x in (item.get("location"), item.get("note")) if x)
-                checks.insert(0, f"复核{label}" + (f"（{context[:130]}）" if context else "。"))
-        elif field.get("note"):
-            checks.insert(0, f"复核上次登记位置及问题：{field['note'][:180]}")
-        else:
-            checks.insert(0, "优先复查上次登记的位置，拍摄全景和对应隐患细节。")
+                     "逐株核对有树号的未闭合问题，或复查上次登记地点。")
+        entries = field.get("tree_checks") or [{"note": field.get("note", "")}]
+        field_checks, field_focus = [], []
+        for item in entries:
+            tree_id, location = item.get("tree_id"), item.get("location")
+            label = f"树号 {tree_id}" if tree_id else "上次登记点"
+            address = f"{label}（{location[:45]}）" if location else label
+            note = str(item.get("note") or "").strip()
+            check, parts = check_at(f"{address}，", note, "对照原记录复查并补充部位照片。")
+            if note:
+                check += f" 上次记录为「{note[:95]}」。"
+            field_checks.append(check)
+            if parts:
+                field_focus.append(f"{label} · {parts}")
+        checks = field_checks + checks
+        focus = field_focus + focus
         score += 30 if field["status"] == "发现隐患" else 20
     tree_count = number(road.get("tree_points")) or number(tree.get("树库树点数"))
     tall = number(tree.get("树高均值_m")) >= 15 or number(tree.get("大树占比")) >= 0.3
@@ -149,6 +160,8 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
             target = {"school": "校门与接送等候区", "hospital": "门急诊出入口和救护车通道", "bus": "候车区、站亭和上下车点"}[key]
             add_evidence("周边设施", f"{label} {name} · 约 {round(metres)} m", f"重点查看{target}一侧。")
             checks.append(f"重点查看{name}一侧，记录伸向{target}的枯枝、裂枝或倒伏影响范围。")
+            if not focus:
+                focus.append(f"{label}出入口周边")
             score += points
     road_kind = road["road_class"] or "其他"
     if str(road.get("sidewalk") or "").startswith(("是", "有")) or number(road.get("sidewalk_m"), float("inf")) <= 25:
@@ -168,6 +181,7 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
         checks.append("确认该段是否有行道树，沿可通行侧检查树干、树冠和根盘，登记可见异常。")
     minutes = min(45, ceil(7 + number(road.get("length_m")) / 145 + min(tree_count, 30) / 6 + len(checks) * 2))
     return {"id": road_id, "road": road, "score": round(min(score, 100), 1), "checks": checks,
+            "focus": "；".join(dict.fromkeys(focus[:2])) or ("历史点位复查" if refs else "现状巡查"),
             "evidence": evidence, "sources": dict(sources), "filings": refs, "inspection": minutes, "gust": gust}
 
 
@@ -192,7 +206,7 @@ def rank_roads(roads, observed, density, filings, tree_features, feedback, weath
             detail = (f"预计 {first:%m-%d %H:%M} 起有达标时段 · 共 {profile['hit_hours']} 个小时区间"
                       f" · 峰值小时 {peak_start:%m-%d %H:%M}–{profile['peak_end']:%H:%M}")
             task["evidence"].append(detail)
-            task["sources"]["气象预报"].append((detail, "较早达标、达标小时更多的路段提高巡检优先级。"))
+            task["sources"]["气象预报"].append((detail, "达标更早、持续时间更长的路段提高巡检优先级。"))
             task["first_wind"] = first
         if provided is not None:
             task["score"] = provided[road_id]["优先分"]

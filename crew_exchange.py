@@ -10,6 +10,7 @@ from time import monotonic
 import qrcode
 
 from dispatch import RECENT_STATES
+from patrol_progress import station_receipts
 
 
 LINK_HOURS = 6
@@ -56,7 +57,14 @@ class CrewExchange:
     def read(self, token):
         with self._lock:
             entry = self._active(token)
-            return (entry.package, dict(entry.progress)) if entry else None
+            if not entry:
+                return None
+            return entry.package, station_receipts((), (), entry.progress.values())
+
+    def reports(self, token):
+        with self._lock:
+            entry = self._active(token)
+            return [row.copy() for row in entry.progress.values()] if entry else []
 
     def update(self, token, package):
         with self._lock:
@@ -65,12 +73,13 @@ class CrewExchange:
                 entry.package = package
                 entry.roads = self.roads(package)
 
-    def record(self, token, road_id, status, timestamp, photo_count):
+    def record(self, token, road_id, status, timestamp, photo_count, tree_id=""):
         with self._lock:
             entry = self._active(token)
             if not entry or road_id not in entry.roads or status not in RECENT_STATES:
                 return False
-            entry.progress[road_id] = {"status": status, "time": timestamp, "photo_count": photo_count}
+            entry.progress[road_id, tree_id] = {"road_id": road_id, "tree_id": tree_id,
+                                                 "status": status, "time": timestamp, "photo_count": photo_count}
             return True
 
     def report_owner(self, token, road_id):

@@ -26,7 +26,8 @@ def clock(plan, minutes=0):
 def visit_time(plan, minutes):
     if plan.get("emergency"):
         return f"出发后 {minutes} 分钟"
-    return clock(plan, minutes)[11:]
+    estimate = plan["at"] + timedelta(minutes=minutes)
+    return estimate.strftime("%m-%d %H:%M" if estimate.date() != plan["at"].date() else "%H:%M")
 
 
 def route_for(crew, back):
@@ -104,7 +105,14 @@ def crew_sheet(plan, crew):
 
 
 def crew_package(plan, crew):
-    stops = [{"id": item["id"], "checks": item["checks"]} for item in crew["stops"]]
+    stops = []
+    for item in crew["stops"]:
+        stop = {"id": item["id"], "checks": item["checks"]}
+        if type(item.get("arrival")) is int and plan.get("at"):
+            stop["eta"] = visit_time(plan, item["arrival"])
+        if type(item.get("inspection")) is int:
+            stop["inspection"] = item["inspection"]
+        stops.append(stop)
     start = {key: crew["start"][key] for key in ("name", "lat", "lng")} if crew.get("start") else None
     return json.dumps({"version": 1, "plan": plan["id"], "historical": plan["historical"],
                        "start": start, "return_to_base": bool(plan.get("return_to_base")),
@@ -132,7 +140,13 @@ def parse_crew_package(data, segments):
         checks = item["checks"]
         if not isinstance(checks, list) or any(not isinstance(check, str) for check in checks):
             raise ValueError("无效的检查事项。")
-        stops.append({"id": key, "road": segments[key], "checks": checks[:20]})
+        stop = {"id": key, "road": segments[key], "checks": checks[:20]}
+        eta, inspection = item.get("eta"), item.get("inspection")
+        if isinstance(eta, str) and re.fullmatch(r"(?:\d{2}-\d{2} )?(?:[01]\d|2[0-3]):[0-5]\d|出发后 \d{1,3} 分钟", eta):
+            stop["eta"] = eta
+        if type(inspection) is int and 1 <= inspection <= 720:
+            stop["inspection"] = inspection
+        stops.append(stop)
     crew = {"id": source["id"], "name": str(source["name"])[:100], "stops": stops}
     start = package.get("start")
     if start:

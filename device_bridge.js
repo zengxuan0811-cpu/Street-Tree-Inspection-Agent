@@ -5,6 +5,7 @@ export default function ({ parentElement, data, setStateValue }) {
   const button = parentElement.querySelector(".patrol-notice-button");
   const status = parentElement.querySelector(".patrol-notice-status");
   if (!button || !status) return;
+  parentElement.querySelector(".patrol-notice").hidden = data.showControl === false;
   let available = true;
   try {
     const raw = localStorage.getItem(KEY);

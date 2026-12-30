@@ -108,6 +108,12 @@ class Ledger:
             rows = db.execute(f"SELECT payload FROM entries WHERE {clauses} ORDER BY checked DESC, item LIMIT ?", (*params, limit))
             return [json.loads(row[0]) for row in rows]
 
+    def plan_records(self, owner, plan_id):
+        with self.connect() as db:
+            rows = db.execute("SELECT payload FROM entries WHERE owner=? AND json_extract(payload, '$.plan')=?",
+                              (owner, plan_id))
+            return [json.loads(row[0]) for row in rows]
+
     def images(self, owner, record_id):
         with self.connect() as db:
             return list(db.execute("SELECT fmt,data FROM photos WHERE owner=? AND item=? ORDER BY pos", (owner, record_id)))
@@ -169,7 +175,7 @@ def clean_profile(profile):
         return None
     try:
         threshold = float(profile["threshold"])
-        if not isfinite(threshold) or not 5 <= threshold <= 40 or profile["hours"] not in (24, 48):
+        if not isfinite(threshold) or not 5 <= threshold <= 40:
             return None
         if type(profile["back"]) is not bool or not 1 <= int(profile["maximum"]) <= 200:
             return None
@@ -187,8 +193,7 @@ def clean_profile(profile):
                           "source": "已保存的出发地"}, "minutes": minutes, "speed": speed})
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
-    return {"teams": teams, "maximum": int(profile["maximum"]), "back": profile["back"], "hours": profile["hours"],
-            "threshold": threshold}
+    return {"teams": teams, "maximum": int(profile["maximum"]), "back": profile["back"], "threshold": threshold}
 
 
 MAX_IMPORT_ROWS = 60_000

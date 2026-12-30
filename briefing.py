@@ -20,8 +20,8 @@ def brief_page(title, context, summary, body):
     css, tree = brief_assets()
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{escape(title)} · 风来之前</title><style>{css}</style></head>
-<body><main><header class="brief-cover"><div><p class="imprint">风来之前 · 北京丰台</p>
+<title>{escape(title)} · 行道树巡检调度智能体</title><style>{css}</style></head>
+<body><main><header class="brief-cover"><div><p class="imprint">行道树巡检调度智能体 · 北京丰台</p>
 <h1>{escape(title)}</h1><p class="context">{escape(context)}</p></div>
 <img alt="" src="data:image/webp;base64,{tree}"></header>
 <div class="toolbar"><button type="button" onclick="window.print()">打印 / 保存 PDF</button></div>

@@ -3,7 +3,7 @@
 from datetime import timedelta
 
 from dispatch import match_forecasts
-from forecast import forecast_samples
+from forecast import HOUR, QUARTER_HOUR, forecast_samples, interval_ends
 
 
 def monitor_snapshot(roads, raw, points, now, fetched, hours, trigger):
@@ -30,7 +30,8 @@ def monitor_snapshot(roads, raw, points, now, fetched, hours, trigger):
     key = f"{trigger:.2f}/{onset.isoformat()}/{stage}" if stage in {"alert", "current"} else None
     return {"cells": visible, "matches": matches, "affected": affected, "missing": missing,
             "first_wind": precaution, "expected": onset, "peak": peak, "at": now, "checked": fetched,
-            "stage": stage, "key": key, "lead": lead, "hours": hours, "trigger": trigger}
+            "stage": stage, "key": key, "lead": lead, "hours": hours, "trigger": trigger,
+            "has_trend": any(cell["trend"] for cell in visible)}
 
 
 def map_overview(snapshot, roads):
@@ -52,9 +53,19 @@ def map_overview(snapshot, roads):
 
 
 def imminent_example(points, now, hours):
-    """A deterministic exercise with its first threshold hour about an hour ahead."""
-    current = now.replace(minute=0, second=0, microsecond=0)
-    ends = [(current + timedelta(hours=i)).isoformat(timespec="minutes") for i in range(hours + 2)]
-    return [{"latitude": lat, "longitude": lng, "hourly": {"time": ends,
-             "wind_gusts_10m": [16.5 if lng >= 116.27 and 2 <= i < 7 else 7
-                                for i in range(len(ends))]}} for lat, lng in points]
+    """A repeatable exercise with day-specific dates and place-specific gusts."""
+    anchor = now.replace(minute=0, second=0, microsecond=0)
+    ends = [anchor + i * HOUR for i in range(hours + 2)]
+    trend_ends = interval_ends(now, hours, QUARTER_HOUR)
+    output = []
+    for lat, lng in points:
+        begin = anchor + timedelta(hours=1 if lng >= 116.34 else 3)
+        affected = lng >= 116.27
+        def gust(time, step):
+            return 16.5 if affected and begin <= time - step < begin + timedelta(hours=4) else 7.0
+        output.append({"latitude": lat, "longitude": lng,
+                       "hourly": {"time": [time.isoformat(timespec="minutes") for time in ends],
+                                  "wind_gusts_10m": [gust(time, HOUR) for time in ends]},
+                       "minutely_15": {"time": [time.isoformat(timespec="minutes") for time in trend_ends],
+                                       "wind_gusts_10m": [gust(time, QUARTER_HOUR) for time in trend_ends]}})
+    return output
