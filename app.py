@@ -502,12 +502,26 @@ def plan_from_forecast(catalog, ranking, trees, profile, snapshot, demo=False):
 def watch_receipts(plan):
     plan_id = plan["id"]
     local = st.session_state.field_records.get(plan_id, {}).values()
+    if not plan.get("simulated"):
+        store = ledger()
+        owner = st.session_state.workspace
+        # An app update may keep the previous version's cached store alive.
+        plan_records = getattr(store, "plan_records", None)
+        saved = (plan_records(owner, plan_id) if plan_records else
+                 [row for row in store.records(owner) if row.get("plan") == plan_id])
+        return station_receipts(saved, local, ())
+
     remote = []
+    exchange = crew_exchange()
+    reports = getattr(exchange, "reports", None)
     for crew in plan["crews"]:
-        if token := st.session_state.crew_links.get((plan_id, crew["id"])):
-            remote.extend(crew_exchange().reports(token))
-    saved = [] if plan.get("simulated") else ledger().plan_records(st.session_state.workspace, plan_id)
-    return station_receipts(saved, local, remote)
+        if not (token := st.session_state.crew_links.get((plan_id, crew["id"]))):
+            continue
+        if reports:
+            remote.extend(reports(token))
+        elif entry := exchange.read(token):
+            remote.extend({"road_id": road, **row} for road, row in entry[1].items())
+    return station_receipts((), local, remote)
 
 
 def show_watch_map(snapshot, plan, draft, overlay=None):
@@ -1345,8 +1359,9 @@ def show_receipt_form(plan, crew, stop, token=None, remote_status=None):
                 st.session_state.receipt_storage_warning = "工作区照片容量已满，文字回执已回传。请下载本机照片归档。"
             if token:
                 count = 0 if skipped else len(row["photos"])
-                confirmed = crew_exchange().record(token, road_id, status, row["time"], count, tree_id=row["tree_id"])
-                st.session_state.phone_receipt_message = confirmed
+                exchange = crew_exchange()
+                details = {"tree_id": row["tree_id"]} if hasattr(exchange, "reports") else {}
+                st.session_state.phone_receipt_message = exchange.record(token, road_id, status, row["time"], count, **details)
             st.rerun()
 
 
