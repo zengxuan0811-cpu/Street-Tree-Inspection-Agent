@@ -70,15 +70,31 @@ export default function ({ parentElement, data, setStateValue }) {
     map.attributionControl.setPrefix(false);
     map.attributionControl.addAttribution('<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>');
     root.classList.toggle("fengtai-map-pick", !data.readonly);
-    const tiles = leaflet.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, className: "ops-basemap" });
-    tiles.addTo(map);
+    const raster = leaflet.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19, className: "ops-basemap",
+    });
+    const vector = leaflet.layerGroup();
+    const local = leaflet.layerGroup();
+    const layers = leaflet.control.layers(
+      { "丰台路网": vector, "OpenStreetMap 街道": raster }, {}, { position: "topright" }
+    ).addTo(map);
+    leaflet.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
+    if (data.inspect) vector.addTo(map);
+    else raster.addTo(map);
+    vector.addLayer(local);
     localRoads().then((roads) => {
       if (disposed) return;
       leaflet.geoJSON(roads, {
         interactive: false,
-        style: { color: "#547d7c", weight: 1.3, opacity: 0.55 },
-      }).addTo(map).bringToBack();
-    }).catch(() => {});
+        style: { color: "#6d786d", weight: 1.25, opacity: .57 },
+      }).addTo(local);
+    }).catch(() => {
+      if (!disposed && map.hasLayer(vector)) raster.addTo(map);
+    });
+    raster.on("tileerror", () => {
+      if (!map.hasLayer(raster) || map.hasLayer(vector)) return;
+      map.removeLayer(raster).addLayer(vector);
+    });
 
     let marker;
     let scopeCircle;
@@ -98,16 +114,51 @@ export default function ({ parentElement, data, setStateValue }) {
 
     if (data.readonly) {
       const feature = leaflet.featureGroup().addTo(map);
-      const tones = { active: "#ae4b2e", quiet: "#397b70", missing: "#9a6f2a" };
+      const tones = { active: "#b13a15", quiet: "#69706b", missing: "#a46f1d" };
+      if (data.impact?.coordinates?.length) {
+        const impact = leaflet.geoJSON(data.impact, {
+          interactive: false, style: { color: "#b73714", weight: 3.3, opacity: .86 },
+        }).addTo(map);
+        layers.addOverlay(impact, "达标路段");
+      }
+      if (data.imported) {
+        const added = leaflet.geoJSON(data.imported, {
+          style: { color: "#294f83", fillOpacity: .13, weight: 2.6, opacity: .9 },
+          pointToLayer: (_, point) => leaflet.circleMarker(point, {
+            radius: 6, weight: 2, color: "#fff", fillColor: "#294f83", fillOpacity: .95,
+          }),
+          onEachFeature: (record, layer) => layer.bindTooltip(textLabel(record.properties.name)),
+        }).addTo(map);
+        layers.addOverlay(added, "导入的地图图层");
+
+        const locate = new leaflet.Control({ position: "topleft" });
+        locate.onAdd = () => {
+          const wrapper = leaflet.DomUtil.create("div", "leaflet-bar");
+          const button = leaflet.DomUtil.create("button", "map-fit-button", wrapper);
+          button.type = "button";
+          button.textContent = "导入";
+          button.title = "定位导入图层";
+          button.setAttribute("aria-label", "定位导入图层");
+          leaflet.DomEvent.disableClickPropagation(wrapper);
+          leaflet.DomEvent.on(button, "click", () => {
+            const bounds = added.getBounds();
+            if (bounds.isValid()) map.fitBounds(bounds, { padding: [25, 25], maxZoom: 16 });
+          });
+          return wrapper;
+        };
+        locate.addTo(map);
+      }
+      const points = leaflet.featureGroup().addTo(feature);
+      if (data.inspect && data.forecast?.length) layers.addOverlay(points, "气象格点");
       for (const forecast of data.forecast ?? []) {
         if (forecast.tone === "active") {
           leaflet.circleMarker([forecast.lat, forecast.lng], {
             radius: 17, color: "#d67655", weight: 2, opacity: .48, fillOpacity: .08, interactive: false,
-          }).addTo(feature);
+          }).addTo(points);
         }
         leaflet.circleMarker([forecast.lat, forecast.lng], {
           radius: 8, color: "white", weight: 2, fillOpacity: .92, fillColor: tones[forecast.tone],
-        }).bindTooltip(textLabel(forecast.label)).addTo(feature);
+        }).bindTooltip(textLabel(forecast.label)).addTo(points);
       }
       for (const road of data.segments ?? []) {
         leaflet.geoJSON(road, { style: { color: "#a64c34", weight: 4, opacity: 0.9 } }).addTo(feature);
@@ -147,7 +198,10 @@ export default function ({ parentElement, data, setStateValue }) {
       pendingBounds = feature.getBounds();
       if (data.timeline) message.textContent = "带光环的砖红点为本小时预计达标格点。站点编号表示班组和站序，绿色为预计已查，金色为预计巡检中。";
       else if (data.networkLines) message.textContent = "深绿实线沿道路，砖红色标出巡检路段，短虚线连接路网与任务点。";
-      else message.textContent = data.forecast?.length ? "砖红为预计达标，绿色为未见达标，黄褐色为预报不完整。"
+      else if (data.inspect) message.textContent = data.imported
+        ? "点击气象点查看预报，或用左侧「导入」定位叠加图层。"
+        : "点击气象格点查看位置、峰值阵风和关联路段。";
+      else message.textContent = data.forecast?.length ? "朱红为预计达标，灰绿为未见达标，琥珀色为预报不完整。"
         : "实线为目标路段，虚线为班组访问顺序。";
     } else {
       if (selected) mark(selected.lat, selected.lng);

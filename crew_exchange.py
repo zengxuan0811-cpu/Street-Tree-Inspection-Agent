@@ -20,6 +20,7 @@ class CrewLink:
     package: str
     roads: frozenset
     expires: float
+    owner: str | None = None
     progress: dict = field(default_factory=dict)
 
 
@@ -42,14 +43,14 @@ class CrewExchange:
             return None
         return entry
 
-    def create(self, package):
+    def create(self, package, owner=None):
         with self._lock:
             now = self._clock()
             self._links = {key: entry for key, entry in self._links.items() if entry.expires > now}
             if len(self._links) >= self._limit:
                 raise ValueError("接单码暂时达到容量上限，可下载班组交接文件。")
             token = token_urlsafe(24)
-            self._links[token] = CrewLink(package, self.roads(package), now + self._ttl)
+            self._links[token] = CrewLink(package, self.roads(package), now + self._ttl, owner=owner)
             return token
 
     def read(self, token):
@@ -71,6 +72,11 @@ class CrewExchange:
                 return False
             entry.progress[road_id] = {"status": status, "time": timestamp, "photo_count": photo_count}
             return True
+
+    def report_owner(self, token, road_id):
+        with self._lock:
+            entry = self._active(token)
+            return entry.owner if entry and road_id in entry.roads else None
 
     def revoke(self, token):
         with self._lock:

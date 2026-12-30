@@ -4,12 +4,15 @@ import gzip
 import io
 import json
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from html import escape
 from math import isfinite
 from pathlib import Path
+from secrets import token_urlsafe
 from urllib.parse import urlencode
+from xml.etree.ElementTree import ParseError
 from uuid import uuid4
 from zipfile import BadZipFile
 
@@ -17,9 +20,12 @@ import requests
 import streamlit as st
 
 from crew_exchange import LINK_HOURS, CrewExchange, qr_image
-from dispatch import FILING_ID, RECENT_STATES, allocate, historical_evidence, match_forecasts, rank_roads, scoped_roads
-from forecast import forecast_points, forecast_samples, get_hourly, pre_wind_window
-from paperwork import (EMERGENCY_NOTE, archive_observations, clock, crew_package, crew_sheet, field_archive,
+from dispatch import FILING_ID, RECENT_STATES, allocate, historical_evidence, rank_roads, scoped_roads
+from forecast import forecast_points, get_hourly, pre_wind_window
+from map_layers import layer_geometry
+from patrol_monitor import imminent_example, map_overview, monitor_snapshot
+from patrol_records import Ledger, WORKSPACE, clean_backup, clean_profile, import_records, status_observations
+from paperwork import (EMERGENCY_NOTE, clock, crew_package, crew_sheet, field_archive,
                        map_link, parse_crew_package, photo_type, route_for, visit_time)
 from presentation import show_backtest, show_dispatch_brief, show_network, show_timeline
 from road_network import RoadNetwork
@@ -34,7 +40,8 @@ CASE_PLACES = ("0_5453410797", "0_5158580594")
 PUBLIC_APP = "https://zengxuan0811-cpu-street-tree-inspection-agent-app-tshpmh.streamlit.app/"
 WIND_GUIDANCE = "https://yjglj.beijing.gov.cn/art/2022/10/31/art_2746_244058.html"
 LIVE, HISTORY = "风前部署", "历史推演"
-HOME, DESK, RESULT, FIELD = "首页", "调度台", "班组任务单", "现场回执"
+HOME, DESK, RESULT, FIELD, EVIDENCE = "监测预警", "安排巡检", "巡检任务", "现场回执", "复盘证据"
+SCREENS = [HOME, DESK, RESULT, FIELD, HISTORY, EVIDENCE]
 RANK_COLUMNS = {"路段ID", "道路名称", "起止范围", "优先分", "优先级", "排序依据"}
 
 
@@ -78,7 +85,7 @@ def network_legs(points, walking):
     return [network.route(start, end) for start, end in zip(points, points[1:])]
 
 
-@st.cache_data(ttl=900, max_entries=24, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=24, show_spinner=False)
 def hourly_forecast(points, hours, forecast_hour):
     # The cache rolls over at the next hour as well as at its time limit.
     return get_hourly(points, hours), now_beijing()
@@ -89,39 +96,80 @@ def artwork(name):
     return base64.b64encode((ROOT / "static" / f"{name}.webp").read_bytes()).decode("ascii")
 
 
-def show_home(catalog, ranking, trees, places):
+@st.cache_resource
+def ledger():
+    return Ledger()
+
+
+@st.cache_resource(show_spinner=False)
+def town_roads():
+    return scoped_roads(datasets()[0]["segments"])
+
+
+def operator_profile(places):
+    stored = ledger().profile(st.session_state.workspace)
+    return stored or {"teams": exercise_teams(places), "maximum": 30, "back": True, "threshold": 13.9, "hours": 24, "example": True}
+
+
+def apply_profile(data):
+    values = {"cfg_count": len(data["teams"]), "cfg_maximum": data["maximum"], "cfg_back": data["back"],
+              "cfg_trigger": data["threshold"], "cfg_hours": data["hours"]}
+    for i, team in enumerate(data["teams"], 1):
+        values.update({f"cfg_name_{i}": team["name"], f"cfg_minutes_{i}": team["minutes"], f"cfg_speed_{i}": team["speed"]})
+        st.session_state.locations[team["id"]] = team["start"]
+    st.session_state.next_settings = values
+
+
+def restore_workspace(segments, places):
+    state = st.session_state.get("device_workspace", {})
+    packet = state.get("restored") if state else None
+    if not isinstance(packet, dict) or not WORKSPACE.fullmatch(str(packet.get("workspace", ""))):
+        return
+    previous = packet["workspace"]
+    if previous == st.session_state.workspace:
+        return
+    st.session_state.workspace = previous
+    backup = clean_backup(packet.get("records"), segments, now_beijing())
+    ledger().restore(previous, backup)
+    if not ledger().profile(previous) and (profile := clean_profile(packet.get("profile"))):
+        ledger().update_profile(previous, profile)
+    apply_profile(operator_profile(places))
+    return True
+
+
+def show_home():
     st.html(f'''<header class="wind-hero">
         <img alt="风雨将至的街巷里，一棵完整的行道槐树立在路侧" src="data:image/webp;base64,{artwork('tree-watch')}">
-        <div class="wind-intro"><p class="wind-place">北京市 · 丰台区</p><h1>风来之前</h1>
+        <div class="wind-intro"><p class="wind-place">北京 · 丰台</p><h1>风来之前</h1>
         <p class="wind-subtitle">行道树巡检调度台</p></div><span class="scene-note">巡检场景示意</span></header>''')
-    cards = (
-        ("weather", "安排巡检", "选预警、划范围、填班组工时", DESK),
-        ("route", "班组任务单", "看优先路段、比路线、下载任务单", RESULT),
-        ("field", "现场回执", "填检查结论、上传照片、导出记录", FIELD),
-    )
-    for column, (image, title, description, screen) in zip(st.columns(3, gap="medium"), cards):
-        with column.container(border=True):
-            st.html(f'''<div class="desk-card"><img alt="" src="data:image/webp;base64,{artwork('field-view-' + image)}">
-                <div><h2>{title}</h2><p>{description}</p></div></div>''')
-            st.button(f"打开{title}", key=f"open_{image}", width="stretch", on_click=set_screen, args=(screen,))
+
+
+def home_actions():
     with st.container(border=True):
         left, right = st.columns([2.5, 1], vertical_alignment="center")
-        left.markdown("#### 历史案例 · 两个班组，各有 3 小时")
-        left.caption("2024 年 5 月 30 日 14:10 · 丰台大风蓝色预警 · 丰台站与北京南站出发")
-        if right.button("一键运行历史案例", type="primary", width="stretch"):
-            load_history_case(catalog, ranking, trees, places)
-        if right.button("直接打开风后复盘", width="stretch"):
-            load_history_case(catalog, ranking, trees, places, detail=REVIEW)
-    with st.container(border=True):
-        left, right = st.columns([2.5, 1], vertical_alignment="center")
-        left.markdown("#### 模拟演练 · 看风况和班组进度如何变化")
-        left.caption("使用固定模拟风况，可演示时间轴和两个设备之间的接单回传。")
-        if right.button("启动模拟演练", width="stretch"):
-            load_timeline_demo(catalog, ranking, trees, places)
+        left.markdown("#### 模拟提前一小时预警")
+        left.caption("单独体验自动判断影响范围、生成方案和手机接单。演练不会写入实际台账。")
+        if right.button("启动提前预警演练", width="stretch"):
+            start_demo_alert()
 
 
 def set_screen(screen):
+    remember_screen(screen)
     st.session_state.screen = screen
+
+
+def remember_screen(screen):
+    previous = st.session_state.get("active_screen", HOME)
+    if screen != previous:
+        st.session_state.nav_trail = [*st.session_state.nav_trail[-11:], previous]
+        st.session_state.active_screen = screen
+
+
+def go_back():
+    if st.session_state.nav_trail:
+        previous = st.session_state.nav_trail.pop()
+        st.session_state.active_screen = previous
+        st.session_state.screen = previous
 
 
 def saved_input(key, default=None):
@@ -167,16 +215,15 @@ def remember_coordinates(key):
     st.session_state.pop(f"place_{key}", None)
 
 
-def pick_location(key, places, label, radius=None):
+def pick_location(key, places, label):
     st.selectbox(label, list(places), index=None, key=f"place_{key}",
                  format_func=lambda value: f"{places[value]['name']} · {places[value]['category']}",
                  placeholder="输入地点名称，例如丰台站、南苑医院", on_change=remember_place, args=(key, places))
     selected = st.session_state.locations.get(key)
-    map_widget(key=f"map_{key}", data={"selected": selected, "radius": radius,
-               "hint": "在地图上点击中心点。" if radius else "在地图上点击班组出发地点。"},
+    map_widget(key=f"map_{key}", data={"selected": selected, "hint": "在地图上点击班组出发地点。"},
                on_picked_change=partial(remember_point, key))
     if selected:
-        st.caption(f"已保存 · {selected['name']} · {selected['source']}")
+        st.caption(f"已选 · {selected['name']} · {selected['source']}")
     with st.expander("输入经纬度"):
         lat, lng = st.columns(2)
         lat.number_input("纬度 °N", 39.5, 40.1, float((selected or {}).get("lat", 39.855)),
@@ -220,26 +267,12 @@ def historical_inputs(warnings):
     return at, recorded_weather(key, record), upload, errors
 
 
-def live_inputs():
-    sources = ["在线阵风预报", "录入正式预警"]
-    source = st.radio("天气来源", sources, index=saved_index("cfg_weather", sources), horizontal=True, key="cfg_weather")
-    if source == "在线阵风预报":
-        left, right = st.columns(2)
-        periods = [24, 48]
-        hours = left.selectbox("预报时段", periods, index=saved_index("cfg_hours", periods),
-                               format_func=lambda value: f"未来 {value} 小时", key="cfg_hours")
-        threshold = right.number_input("用于调度的阵风触发值（m/s）", 5.0, 40.0,
-                                       saved_input("cfg_trigger", 13.9), 0.5, key="cfg_trigger")
-        st.caption("按 Open-Meteo 网格的逐小时阵风筛查路段。达到触发值的时段和预报缺口会在结果页列出。")
-        return {"title": "在线阵风预报", "source": "Open-Meteo", "hours": hours,
-                "trigger": threshold, "level": ""}, []
-
+def notice_inputs():
     base = st.session_state.base_time
     left, right = st.columns([2, 1])
     title = left.text_input("公告名称", saved_input("cfg_notice", ""), placeholder="例如 丰台区大风蓝色预警", key="cfg_notice").strip()
     levels = ["蓝色", "黄色", "橙色", "红色", "原文未标明"]
     level = right.selectbox("预警等级", levels, index=saved_index("cfg_level", levels), key="cfg_level")
-    st.caption("按公告选择影响范围。局部预警可在下方点选影响中心并设置半径。")
     left, middle, right = st.columns(3)
     issued = left.datetime_input("公告发布时间", saved_input("cfg_issued", base), key="cfg_issued")
     start = middle.datetime_input("预计大风开始", saved_input("cfg_start", base + timedelta(hours=4)), key="cfg_start")
@@ -316,32 +349,28 @@ def snapshot_ranking(records, roads, filings, cutoff):
     return result
 
 
-def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, area, teams, maximum, back, upload):
+def run_plan(catalog, ranking, trees, historical, at, weather, area, teams, maximum, back, upload=None,
+             snapshot=None, use_history=False):
     cutoff = weather["evidence_at"] if historical else at
     universe = scoped_roads(catalog["segments"], cutoff=cutoff, historical=historical)
-    roads = scoped_roads(universe, center, radius) if center else universe
+    roads = universe
     if not roads:
-        raise ValueError("所选影响范围内没有可用的丰台区路段，请调整范围。")
+        raise ValueError("此时点没有可用的丰台区路段。")
     score_source = "历史备案与路段证据重新筛查" if historical else "历史备案、树木线索与本轮天气重新筛查"
     window = None
     emergency = False
     profiles = None
     if not historical and "trigger" in weather:
-        points = forecast_points(roads)
-        if weather.get("simulated"):
-            raw, fetched = demo_weather(points, at, weather["hours"]), None
-        else:
-            raw, fetched = hourly_forecast(points, weather["hours"], at.replace(minute=0))
-        samples = forecast_samples(raw, points, at, weather["hours"], weather["trigger"])
-        profiles = match_forecasts(roads, samples)
-        peak_values = [cell["gust"] for cell in samples if cell.get("road_count") and cell["gust"] is not None]
-        if not peak_values:
-            raise ValueError("在线预报未返回可用的阵风数据。可尝试录入正式预警。")
-        affected_hours = [cell["first_wind"] for cell in samples if cell.get("road_count") and cell["first_wind"]]
-        weather.update(samples=samples, first_wind=min(affected_hours, default=None), fetched=fetched,
-                       max_gust_mps=max(peak_values), evaluated_at=at,
-                       uncertain_roads=sum(bool(cell["missing_hours"]) for cell in profiles.values()))
-        score_source = "路段证据 · 阵风峰值 · 最早达标时段 · 达标小时数"
+        snapshot = snapshot or collect_forecast(roads, at, weather["hours"], weather["trigger"], weather.get("simulated"))
+        if snapshot["stage"] == "unavailable":
+            raise ValueError("在线预报未返回可用的阵风数据。可核对正式预警后重新筛查。")
+        profiles = snapshot["matches"]
+        weather.update(samples=snapshot["cells"], first_wind=snapshot["first_wind"], fetched=snapshot["checked"],
+                       max_gust_mps=snapshot["peak"], evaluated_at=at, uncertain_roads=snapshot["missing"],
+                       expected=snapshot["expected"], affected=len(snapshot["affected"]))
+        score_source = "历史巡检和公开工单 · 周边环境 · 逐小时阵风"
+
+
     if not historical and weather.get("first_wind"):
         window, emergency = pre_wind_window(weather["first_wind"], at)
 
@@ -351,19 +380,22 @@ def run_plan(catalog, ranking, trees, historical, at, weather, center, radius, a
     if historical and upload:
         source = snapshot_ranking(csv_ranking(upload, weather["id"]), roads, filings, cutoff)
         score_source = "已上传的同预警排序 · 按时点筛选"
-    elif historical and weather["id"] == HISTORY_DEFAULT:
+    elif historical and not use_history and weather["id"] == HISTORY_DEFAULT:
         source = snapshot_ranking(ranking, roads, filings, cutoff)
         score_source = "组员提供的历史排序 · 按时点筛选"
     if historical and cutoff < datetime(2024, 5, 30, 14, 10):
         # The tree summaries come from the supplied May 2024 ranking snapshot.
         trees = {}
-    findings = {} if historical or weather.get("simulated") else st.session_state.observations
+    use_records = (not historical and not weather.get("simulated")) or (historical and use_history)
+    findings = status_observations(ledger().records(st.session_state.workspace, before=cutoff if historical else None)) if use_records else {}
+    if historical and use_history:
+        score_source = "按回放时点使用历史台账、公开工单与路段证据"
     ranked = rank_roads(roads, observed, density, filings, trees, findings, weather, source, profiles)
     # A zero-minute pre-wind window must not starve the crews: once the wind
     # interval has started, switch to emergency response using their full shift.
     crews, unassigned = allocate(ranked, teams, maximum, None if emergency else window, back)
     return {"id": uuid4().hex[:10], "at": at, "area": area, "weather": weather, "count": len(roads), "maximum": maximum,
-            "scope_center": center, "scope_radius": radius,
+            "scope_center": None, "scope_radius": 0,
             "evidence_count": unique, "ranked": ranked, "crews": crews, "unassigned": unassigned,
             "assigned": sum(len(crew["stops"]) for crew in crews), "window": window, "score_source": score_source,
             "return_to_base": back, "historical": historical, "simulated": bool(weather.get("simulated")),
@@ -376,7 +408,9 @@ def issue_blocker(plan, access):
     if access["current"] is not plan:
         return "任务单已更新，请从当前计划重新打开。"
     first_wind = plan["weather"].get("first_wind")
-    if plan["historical"]:
+    if plan.get("example_resources") and not plan["historical"] and not plan.get("simulated"):
+        return "本方案使用示例班组。保存实际班组后重新生成方案，即可下发。"
+    if plan["historical"] or plan.get("simulated"):
         return ""
     now = now_beijing()
     end = plan["weather"].get("end")
@@ -398,8 +432,13 @@ def publish_plan(plan):
 
 def open_result(plan, detail=None):
     publish_plan(plan)
-    st.session_state.screen_next = RESULT
-    st.session_state.result_view_next = detail
+    page = EVIDENCE if detail in (WIND, TIMELINE, REVIEW) else RESULT
+    st.session_state.screen_next = page
+    if page == EVIDENCE:
+        st.session_state.evidence_next = VIEW_REVIEW if detail == REVIEW else VIEW_BASIS
+        st.session_state.basis_next = TIMELINE if detail == TIMELINE else WIND
+    else:
+        st.session_state.result_view_next = detail
     st.rerun()
 
 
@@ -410,94 +449,300 @@ def exercise_teams(places):
 
 def load_history_case(catalog, ranking, trees, places, detail=None):
     weather = recorded_weather(HISTORY_DEFAULT, catalog["warnings"][HISTORY_DEFAULT])
-    teams = exercise_teams(places)
     at = weather["evidence_at"]
-    with st.spinner("正在按 2024 年 5 月 30 日的预警和班组工时复算…"):
-        plan = run_plan(catalog, ranking, trees, True, at, weather, None, 0, "丰台全区", teams, 30, True, None)
-    preset = {"cfg_mode": HISTORY, "cfg_history": HISTORY_DEFAULT, f"cfg_history_at_{HISTORY_DEFAULT}": at,
-              "cfg_area": "丰台全区", "cfg_count": 2, "cfg_maximum": 30, "cfg_back": True}
-    for index, team in enumerate(teams, 1):
-        preset.update({f"cfg_name_{index}": team["name"], f"cfg_minutes_{index}": 180, f"cfg_speed_{index}": 25})
-        st.session_state.locations[team["id"]] = team["start"]
-    st.session_state.next_settings = preset
+    with st.spinner("正在按历史预警和班组工时复算…"):
+        plan = run_plan(catalog, ranking, trees, True, at, weather, "丰台｜历史预警范围",
+                        exercise_teams(places), 30, True)
     open_result({**plan, "case": True}, detail)
 
 
-def load_timeline_demo(catalog, ranking, trees, places):
-    weather = {"title": "模拟阵风演练", "source": "演练数据", "simulated": True, "hours": 12, "trigger": 13.9, "level": ""}
-    teams = exercise_teams(places)
+def collect_forecast(roads, at, hours, threshold, simulated=None):
+    points = forecast_points(roads)
+    if simulated:
+        raw = imminent_example(points, at, hours) if simulated == "imminent" else demo_weather(points, at, hours)
+        fetched = None
+    else:
+        raw, fetched = hourly_forecast(points, hours, at.replace(minute=0))
+    return monitor_snapshot(roads, raw, points, at, fetched, hours, threshold)
+
+
+def start_demo_alert():
+    st.session_state.demo_started = now_beijing().replace(minute=10)
+    st.rerun()
+
+
+def plan_from_forecast(catalog, ranking, trees, profile, snapshot, demo=False):
+    weather = {"title": "提前预警演练" if demo else "在线阵风预报", "source": "模拟气象" if demo else "Open-Meteo",
+               "hours": snapshot["hours"], "trigger": snapshot["trigger"], "level": "", "simulated": demo}
+    plan = run_plan(catalog, ranking, trees, False, snapshot["at"], weather, "北京丰台 · 达标预报格点",
+                    profile["teams"], profile["maximum"], profile["back"], snapshot=snapshot)
+    plan["example_resources"] = profile.get("example", False)
+    return plan
+
+
+def show_watch_map(snapshot, overlay=None):
+    st.caption("朱红线为达标格点覆盖路段，灰色点未达标，琥珀色点为缺测。底图和导入图层可独立切换。")
+    cells, impact = map_overview(snapshot, town_roads()) if snapshot else ([], None)
+    map_widget(key="watch_area_map", data={"selected": {"lat": 39.841, "lng": 116.256, "zoom": 11},
+               "readonly": True, "inspect": True, "forecast": cells, "impact": impact, "imported": overlay})
+
+
+def prepare_watch_draft(catalog, ranking, trees, profile, snapshot, demo):
+    latest = ledger().records(st.session_state.workspace) if not demo else []
+    signature = tuple((row["id"], row["time"], row["status"], row.get("note", "")) for row in latest)
+    decision = st.session_state.get("watch_draft")
+    weather = snapshot["key"], snapshot["at"], tuple(
+        (item["lat"], item["lng"], item["gust"], item["first_wind"], item["missing_hours"]) for item in snapshot["cells"]
+    )
+    revision = demo, weather, profile, signature
+    if not decision or decision["revision"] != revision:
+        plan = plan_from_forecast(catalog, ranking, trees, profile, snapshot, demo)
+        decision = {"revision": revision, "plan": plan}
+        st.session_state.watch_draft = decision
+    return decision["plan"]
+
+
+@st.fragment(run_every="60s")
+def watch_panel(catalog, ranking, trees, places, expanded=False):
+    profile = operator_profile(places)
+    workspace = st.session_state.workspace
     at = now_beijing()
-    with st.spinner("正在生成用于演示的时间轴和班组任务…"):
-        plan = run_plan(catalog, ranking, trees, False, at, weather, None, 0, "丰台全区", teams, 30, True, None)
-    open_result(plan, TIMELINE)
-
-
-def import_feedback(catalog):
-    with st.expander("带入此前的现场回执"):
-        archive = st.file_uploader("上传先前下载的风前部署回执 ZIP", type=["zip"], key="field_import")
-        if st.button("用于后续排序", disabled=not archive):
-            try:
-                observations = archive_observations(archive.getvalue(), catalog["segments"], now_beijing())
-                for road, value in observations.items():
-                    previous = st.session_state.observations.get(road)
-                    if not previous or value["time"] >= previous["time"]:
-                        st.session_state.observations[road] = value
-            except (BadZipFile, ValueError, KeyError, TypeError, AttributeError, OSError):
-                st.error("无法读取这份回执 ZIP，请选择从本应用导出的部署回执。")
-            else:
-                st.success(f"已读取 {len(observations)} 个路段的反馈。")
+    demo = st.session_state.get("demo_started")
+    # The exercise remains on the chosen forecast snapshot for the demonstration.
+    check_at = demo or at
+    snapshot = None
+    try:
+        snapshot = collect_forecast(town_roads(), check_at, 24 if demo else profile["hours"],
+                                    13.9 if demo else profile["threshold"], "imminent" if demo else None)
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    if restore_workspace(catalog["segments"], places):
+        st.rerun()
+    labels = {"later": "已发现下一轮阵风时段", "clear": "监测中 · 暂无达标阵风",
+              "alert": "距大风约一小时 · 请确认派单", "current": "达标时段已开始 · 请确认应急方案",
+              "partial": "预报不完整 · 待补充核对", "unavailable": "在线预报暂不可用"}
+    stage = snapshot["stage"] if snapshot else "unavailable"
+    description = "每分钟检查，在线预报约每五分钟更新。"
+    if snapshot and snapshot["expected"]:
+        onset = snapshot["expected"]
+        description = f"预计 {onset:%m-%d %H:%M} 起进入首个达标小时 · {len(snapshot['affected']):,} 个受影响路段"
+    alert = None
+    if stage in {"alert", "current"}:
+        key = ("demo/" if demo else "live/") + snapshot["key"]
+        notified = st.session_state.get("notified_winds", [])
+        if key not in notified:
+            st.session_state.notified_winds = [*notified[-39:], key]
+            st.toast(f"{'演练 · ' if demo else ''}{labels[stage]}。已生成班组建议。", icon="🌬️")
+        if not demo:
+            alert = {"id": key, "title": "丰台行道树巡检 · " + labels[stage], "message": description}
+    prefix = "演练 · " if demo else ""
+    css_state = ("urgent" if alert or demo else "quiet") + ("" if expanded else " watch-mini")
+    st.html(f'<section class="watch-status {css_state}"><div><p>丰台风况</p>'
+            f'<h2>{escape(prefix + labels[stage])}</h2></div><p>{escape(description)}</p></section>')
+    records = ledger().records(workspace, limit=120)
+    device_widget(key="device_workspace", data={"workspace": workspace, "records": records,
+                  "profile": {} if profile.get("example") else profile, "alert": alert},
+                  on_restored_change=lambda: None)
+    if stage == "unavailable":
+        st.caption("连接恢复后会自动更新。手头已有正式公告时，可在「安排巡检」录入。")
+    if snapshot and snapshot["missing"]:
+        st.caption(f"{snapshot['missing']:,} 段路存在预报缺测，未纳入自动建议。")
+    if stage == "current":
+        st.warning(EMERGENCY_NOTE)
+    if expanded or stage in {"alert", "current"}:
+        if stage in {"alert", "current"}:
+            draft = prepare_watch_draft(catalog, ranking, trees, profile, snapshot, bool(demo))
+            st.write(f"**建议优先巡检 {draft['assigned']} 段 · {sum(bool(team['stops']) for team in draft['crews'])} 个班组**")
+            if draft["assigned"]:
+                names = list(dict.fromkeys(team["stops"][0]["road"]["map_name"] for team in draft["crews"] if team["stops"]))
+                st.caption("建议首站  " + "、".join(names))
+        if profile.get("example") and not demo:
+            st.caption("目前使用示例班组计算建议，保存真实出发地和可用工时后可以派单。")
+        left, right = st.columns(2)
+        if left.button("查看最新建议" if stage in {"alert", "current"} else "预览巡检方案", type="primary",
+                       disabled=stage in {"clear", "partial", "unavailable"}, key="watch_plan"):
+            open_result(plan_from_forecast(catalog, ranking, trees, profile, snapshot, bool(demo)))
+        if demo:
+            if right.button("退出演练，恢复在线监测", key="exit_watch_exercise"):
+                st.session_state.pop("demo_started", None)
+                st.rerun()
+        else:
+            if right.button("修改班组与阵风触发值", key="watch_settings"):
+                st.session_state.screen_next = DESK
+                st.rerun()
+    if expanded:
+        if snapshot:
+            lead = snapshot["lead"]
+            lead_label = "—" if lead is None else "已开始" if lead <= 0 else f"{max(1, round(lead)):,} 分钟"
+            columns = st.columns(3)
+            columns[0].metric("距离首个达标小时", lead_label)
+            columns[1].metric("覆盖路段", f"{len(snapshot['affected']):,}")
+            columns[2].metric("范围内峰值阵风", "—" if snapshot["peak"] is None else f"{snapshot['peak']:.1f} m/s")
+            if snapshot["checked"]:
+                st.caption(f"Open-Meteo · 更新于 {snapshot['checked']:%m-%d %H:%M}（北京时间） · 触发值 {snapshot['trigger']:g} m/s · 逐小时预报")
+        if not demo:
+            home_actions()
+        st.subheader("天气影响地图")
+        show_watch_map(snapshot, st.session_state.get("map_overlay"))
+        with st.expander("导入地图图层"):
+            st.caption("可叠加本地道路、学校、管养区等 WGS84 图层。气象覆盖仍由预报格点与阵风触发值计算。")
+            layer = st.file_uploader("选择 GeoJSON 或 KML", type=["geojson", "json", "kml"],
+                                     key="watch_overlay_file", max_upload_size=6)
+            add, clear = st.columns(2)
+            if add.button("叠加图层", disabled=not layer):
+                try:
+                    st.session_state.map_overlay = layer_geometry(layer.getvalue(), layer.name)
+                except (ValueError, ParseError, UnicodeError) as error:
+                    st.error(str(error))
+                else:
+                    st.rerun(scope="app")
+            if clear.button("移除导入图层", disabled=not st.session_state.get("map_overlay")):
+                st.session_state.pop("map_overlay", None)
+                st.rerun(scope="app")
 
 
 def dispatch_board(catalog, ranking, trees, places):
     st.title("安排巡检")
-    modes = [LIVE, HISTORY]
-    mode = st.radio("工作模式", modes, index=saved_index("cfg_mode", modes), horizontal=True, key="cfg_mode")
-    historical = mode == HISTORY
-    st.subheader("1. 选择预警")
-    if historical:
-        at, weather, upload, errors = historical_inputs(catalog["warnings"])
-    else:
-        at, upload = None, None
-        weather, errors = live_inputs()
-    st.subheader("2. 确定影响范围")
-    areas = ["丰台全区", "在地图上圈定局部范围"]
-    area_type = st.radio("地理筛选", areas, index=saved_index("cfg_area", areas), horizontal=True,
-                         label_visibility="collapsed", key="cfg_area")
-    center, radius, area = None, 0, "丰台全区"
-    if area_type != "丰台全区":
-        radius = st.slider("影响半径（km）", 0.5, 20.0, saved_input("cfg_radius", 3.0), 0.5, key="cfg_radius")
-        center = pick_location("impact", places, "搜索影响范围中心", radius)
-        if center:
-            area = f"{center['name']}周边 {radius:g} km · 丰台区内"
-        else:
-            errors.append("请搜索或在地图点选预警影响中心。")
-    st.subheader("3. 设置班组与工时")
+    st.caption("调整班组资源，保存后用于每一次自动建议。系统根据预报和触发值圈定覆盖路段。")
+    a, b = st.columns(2)
+    periods = [24, 48]
+    hours = a.selectbox("监测预报时段", periods, index=saved_index("cfg_hours", periods),
+                        format_func=lambda value: f"未来 {value} 小时", key="cfg_hours")
+    threshold = b.number_input("阵风触发值（m/s）", 5.0, 40.0, saved_input("cfg_trigger", 13.9), 0.5, key="cfg_trigger")
+    st.subheader("班组资源")
     teams, maximum, back = team_inputs(places)
-    if not historical:
-        import_feedback(catalog)
-    label = "生成历史推演" if historical else "生成风前部署与班组任务单"
-    if st.button(label, type="primary"):
+    trained = {"teams": teams, "maximum": maximum, "back": back, "threshold": float(threshold), "hours": hours}
+    invalid = [crew_label(team) for team in teams if not team["name"] or not team["start"]]
+
+    def validate():
+        if invalid:
+            st.session_state.dispatch_access["failed"] = True
+            st.error("请填写名称和出发地 · " + "、".join(invalid))
+        return not invalid
+
+    save, generate = st.columns(2)
+    if save.button("保存班组与监测设置", width="stretch"):
+        if validate():
+            ledger().update_profile(st.session_state.workspace, trained)
+            st.session_state.settings_saved = True
+            st.rerun()
+    if st.session_state.pop("settings_saved", False):
+        st.success("已保存。后续自动建议将使用这些班组的出发地、工时和速度。")
+    if generate.button("保存并生成当前方案", type="primary", width="stretch"):
+        if validate():
+            st.session_state.dispatch_access["failed"] = True
+            ledger().update_profile(st.session_state.workspace, trained)
+            try:
+                with st.spinner("正在按阵风覆盖和班组工时计算…"):
+                    snapshot = collect_forecast(town_roads(), now_beijing(), hours, threshold)
+                    plan = plan_from_forecast(catalog, ranking, trees, trained, snapshot)
+            except (requests.RequestException, ValueError, TypeError):
+                st.error("暂时无法获取可用的在线预报。已保存班组，下次连接恢复后可继续。")
+            else:
+                open_result(plan)
+    with st.expander("气象来源备用 · 按正式预警生成"):
+        st.caption("用于来源明确、适用于丰台全区的正式公告。按公告时间运行应急排程。")
+        weather, errors = notice_inputs()
+        if st.button("按公告生成任务"):
+            st.session_state.dispatch_access["failed"] = True
+            if validate() and not errors:
+                plan = run_plan(catalog, ranking, trees, False, now_beijing(), weather, "丰台｜正式公告", teams, maximum, back)
+                ledger().update_profile(st.session_state.workspace, trained)
+                open_result(plan)
+            for error in errors:
+                st.error(error)
+
+
+def show_history_page(catalog, ranking, trees, places):
+    st.title("历史推演")
+    st.caption("用历史调度时点之前的证据重跑分配，比较不同班组和工时可以覆盖哪些路段。")
+    if st.button("运行 2024 年 5 月大风案例", type="primary"):
+        load_history_case(catalog, ranking, trees, places)
+    st.subheader("历史巡检与维修台账")
+    st.caption("至少包含路段ID（或可唯一定位的道路名）、记录时间和检查结论。填写树号可生成单株复查事项。")
+    template = "路段ID,道路名称,树号,记录时间,检查结论,检查事项,纬度,经度\r\n"
+    a, b = st.columns([2, 1])
+    upload = a.file_uploader("导入 CSV 或 Excel", type=["csv", "xlsx"], key="inspection_history", max_upload_size=15)
+    b.download_button("下载历史台账模板", template.encode("utf-8-sig"), "丰台历史巡检模板.csv", "text/csv")
+    if b.button("校验并保存台账", disabled=not upload):
+        try:
+            imported, unresolved = import_records(upload.getvalue(), upload.name, catalog["segments"], now_beijing())
+            ledger().store(st.session_state.workspace, imported)
+        except (ValueError, UnicodeError, BadZipFile, OSError, ParseError, KeyError, TypeError) as error:
+            st.error(f"台账未导入。{error}")
+        else:
+            st.session_state.history_import_summary = len(imported), unresolved
+    if summary := st.session_state.get("history_import_summary"):
+        count, missing = summary
+        st.write(f"本次保存 {count:,} 条台账 · {len(missing):,} 条路段匹配或字段待核对")
+        if missing:
+            st.dataframe(missing, hide_index=True)
+    archived = [row for row in ledger().records(st.session_state.workspace) if row.get("source") in ("导入台账", "历史处置")]
+    if archived:
+        pending = status_observations(archived)
+        totals = {}
+        for row in archived:
+            if not row["road_id"]:
+                continue
+            volume = totals.setdefault(row["road_id"], [row["road"], 0, 0])
+            volume[1] += 1
+            volume[2] += row["status"] != "正常"
+        st.write(f"**历史线索**　累计 {len(archived):,} 条 · {len(totals):,} 段已定位 · {len(pending):,} 段仍需确认")
+        if unlocated := sum(not row["road_id"] for row in archived):
+            st.caption(f"{unlocated:,} 条历史处置仅计入汇总，补齐可唯一对应的路段后可进行定位分析。")
+        if any(row["source"] == "历史处置" for row in archived):
+            st.caption("应急备案按备案日期计入历史线索。已处置记录保留用于复盘。")
+        busiest = sorted(totals.values(), key=lambda item: (-item[2], -item[1], item[0]))[:8]
+        st.dataframe([{"道路": name, "历史记录": all_rows, "异常或复查记录": concern}
+                      for name, all_rows, concern in busiest], hide_index=True)
+    st.subheader("按预警与资源推演")
+    at, weather, provided, errors = historical_inputs(catalog["warnings"])
+    profile = operator_profile(places)
+    choices = ["示例班组", "已保存的调度班组", "自定义本次资源"]
+    option = st.selectbox("推演用的班组资源", choices,
+                          index=saved_index("cfg_history_resources", choices, choices[0 if profile.get("example") else 1]),
+                          key="cfg_history_resources")
+    if option == "自定义本次资源":
+        count = st.slider("班组数", 1, 6, saved_input("cfg_history_teams", 2), key="cfg_history_teams")
+        minutes = st.slider("每组可用工时（分钟）", 15, 360, saved_input("cfg_history_minutes", 180), 15, key="cfg_history_minutes")
+        known = list(places)
+        bases = [st.selectbox(f"班组 {i + 1} 出发地", known,
+                              saved_index(f"cfg_history_base_{i}", known, CASE_PLACES[i % len(CASE_PLACES)]),
+                              format_func=lambda key: places[key]["name"], key=f"cfg_history_base_{i}") for i in range(count)]
+        resources = {"teams": [{"id": f"team_{i + 1}", "name": f"巡检组 {i + 1}", "speed": 25, "minutes": minutes, "start": places[key]}
+                                for i, key in enumerate(bases)], "maximum": 30, "back": True}
+    elif option == "已保存的调度班组":
+        resources = profile
+    else:
+        resources = {"teams": exercise_teams(places), "maximum": 30, "back": True}
+    use = st.checkbox("将历史台账纳入优先级", value=saved_input("cfg_history_use", bool(archived)), disabled=bool(provided),
+                      key="cfg_history_use") and not provided
+    if provided:
+        st.caption("已选择预先计算的排序 CSV，本次使用其排序值。")
+    elif use:
+        eligible = sum(row["source"] == "导入台账" and row["time"] <= weather["evidence_at"].isoformat(timespec="seconds") for row in archived)
+        st.caption(f"该预警发布时已有 {eligible:,} 条导入记录可用。结果会在复盘证据中展示。")
+        use = eligible > 0
+    if st.button("生成历史推演任务", type="primary"):
         st.session_state.dispatch_access["failed"] = True
-        errors.extend(f"请为班组 {index} 填写名称并设置出发地。"
-                      for index, team in enumerate(teams, 1) if not team["name"] or not team["start"])
         if errors:
             for error in errors:
                 st.error(error)
             return
         try:
-            with st.spinner("正在筛查受影响路段，并用各班组的可用工时安排访问顺序…"):
-                plan = run_plan(catalog, ranking, trees, historical, at or now_beijing(), weather, center,
-                                radius, area, teams, maximum, back, upload)
-        except requests.RequestException:
-            st.error("暂时无法取得在线阵风预报。可稍后重试，或按正式公告录入预警。")
+            plan = run_plan(catalog, ranking, trees, True, at, weather, "丰台｜历史预警范围",
+                            resources["teams"], resources["maximum"], resources["back"], provided, use_history=use)
         except (UnicodeError, ValueError) as error:
             st.error(str(error))
         else:
+            standard, _ = allocate(plan["ranked"], exercise_teams(places), resources["maximum"], None, resources["back"])
+            plan["resource_comparison"] = standard
             open_result(plan)
 
 
 OVERVIEW, WIND, COMPARE, STATIONS = "计划总览", "风况与风险", "路线对照", "逐站明细"
 TIMELINE, REVIEW, PHONE = "时间轴", "风后复盘", "手机接单"
+VIEW_BASIS, VIEW_FIELD, VIEW_REVIEW = "本轮派单依据", "现场证据", "历史对照"
 
 
 def open_crew_view(view, crew_id, mode=None):
@@ -598,18 +843,18 @@ def show_wind_chart(cells, trigger):
     x_axis = {"field": "时段结束", "type": "ordinal", "sort": labels,
               "axis": {"values": labels[::max(1, len(labels) // 6)], "labelAngle": 0, "title": "北京时间 · 小时结束"}}
     y_axis = {"field": "最高阵风", "type": "quantitative", "title": "阵风（m/s）"}
-    spec = {"height": 250, "background": "#18363c", "padding": 12,
-            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#d8ebe6", "titleColor": "#d8ebe6",
-                       "domainColor": "#628179", "tickColor": "#628179", "gridColor": "#365951"}}, "layer": [
-        {"mark": {"type": "area", "color": "#66b8a2", "opacity": .33},
+    spec = {"height": 250, "background": "#223229", "padding": 12,
+            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#f3ead3", "titleColor": "#f3ead3",
+                       "domainColor": "#858870", "tickColor": "#858870", "gridColor": "#4c5949"}}, "layer": [
+        {"mark": {"type": "area", "color": "#d4af6c", "opacity": .33},
          "encoding": {"x": x_axis, "y": y_axis, "y2": {"field": "最低阵风"}}},
-        {"mark": {"type": "line", "color": "#9cede0", "point": True},
+        {"mark": {"type": "line", "color": "#ffda94", "point": True},
          "encoding": {"x": x_axis, "y": y_axis, "tooltip": tooltips}},
-        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#efb379", "strokeDash": [6, 5]},
+        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#f39d75", "strokeDash": [6, 5]},
          "encoding": {"y": {"field": "触发值", "type": "quantitative"}}},
     ]}
     st.vega_lite_chart(rows, spec, width="stretch", theme=None)
-    st.caption(f"青色线为当小时格点最高阵风，色带为有数据格点的高低范围，琥珀色虚线为 {trigger:g} m/s 触发值。")
+    st.caption(f"浅金色线为当小时格点最高阵风，色带为有数据格点的高低范围，朱红色虚线为 {trigger:g} m/s 触发值。")
 
 
 def show_wind_risk(plan):
@@ -715,7 +960,7 @@ def show_route_comparison(plan, blocked):
         st.caption("班组已有已下发任务，此预览不会覆盖现行任务单。")
 
 
-def show_stop_details(plan, filings):
+def show_stop_details(plan):
     st.subheader("路线与逐站检查")
     crew = active_crew(plan)
     if not crew["stops"]:
@@ -737,9 +982,17 @@ def show_stop_details(plan, filings):
     road = stop["road"]
     st.markdown(f"### {road['map_name']} · {stop['level']}")
     st.caption(f"{road['range'] or ''} · {road['lng']:.5f}°E，{road['lat']:.5f}°N")
+    st.markdown("#### 哪个班组去")
+    arrival = visit_time(plan, stop["arrival"]) if plan.get("emergency") else clock(plan, stop["arrival"])
+    st.write(f"{crew['name']} · 从 {crew['start']['name']} 出发 · 预计 {arrival} 抵达 · 检查 {stop['inspection']} 分钟")
+    st.markdown("#### 到场看什么")
+    st.write("\n".join(f"- {check}" for check in stop["checks"]))
+
+
+def show_stop_evidence(stop, filings):
     st.markdown("#### 为什么选这段路")
     rows = []
-    for source in ("气象预报", "历史工单", "街景树点", "周边设施", "现场回执"):
+    for source in ("气象预报", "历史工单", "历史巡检", "现场回执", "街景树点", "周边设施"):
         evidence = stop["sources"].get(source)
         if evidence:
             details = escape("；".join(text for text, _ in evidence))
@@ -754,11 +1007,6 @@ def show_stop_details(plan, filings):
             item = filings[ref]
             if str(item.get("reference") or "").startswith("https://"):
                 st.markdown(f"[备案 {ref} · {item.get('location') or '原公告'}]({item['reference']})")
-    st.markdown("#### 哪个班组去")
-    arrival = visit_time(plan, stop["arrival"]) if plan.get("emergency") else clock(plan, stop["arrival"])
-    st.write(f"{crew['name']} · 从 {crew['start']['name']} 出发 · 预计 {arrival} 抵达 · 检查 {stop['inspection']} 分钟")
-    st.markdown("#### 到场看什么")
-    st.write("\n".join(f"- {check}" for check in stop["checks"]))
 
 
 def dispatch_download(render_file, plan, crew, access):
@@ -825,10 +1073,11 @@ def show_roster(plan, blocked):
     st.button("去登记现场回执", on_click=set_screen, args=(FIELD,), disabled=not plan["assigned"])
 
 
-def show_result(plan, catalog):
+def show_result(plan):
     mode = ("模拟演练" if plan.get("simulated") else HISTORY if plan["historical"]
             else "应急响应" if plan.get("emergency") else LIVE)
-    st.title(f"{mode} · 班组任务单")
+    st.title("班组任务单")
+    st.caption(mode)
     weather = plan["weather"]
     st.write(f"**{plan['area']} · {weather['title']}**")
     details = [f"调度 {clock(plan)}", plan["score_source"]]
@@ -851,38 +1100,37 @@ def show_result(plan, catalog):
         st.caption(f"[北京市大风预警防御指引]({WIND_GUIDANCE})")
         if weather.get("end"):
             watch_wind_window(plan, access)
-    elif not plan["historical"] and weather.get("first_wind"):
+    elif not plan["historical"] and not plan.get("simulated") and weather.get("first_wind"):
         watch_wind_window(plan, access)
-    show_coverage(plan)
     if weather.get("uncertain_roads"):
         st.warning(f"{weather['uncertain_roads']:,} 段路的预报小时不完整，已排除自动派单。可核对正式预警后重新筛查。")
     if not plan["ranked"] and not weather.get("uncertain_roads"):
         st.info("本范围内尚未发现达到触发值的路段。" if "trigger" in weather else "这个范围没有符合本次历史条件的排序记录。")
     elif plan["ranked"] and not plan["assigned"] and not reason:
-        st.warning("当前工时与出发地条件下没有排入的任务，可调整班组资源或范围。")
+        st.warning("当前工时与出发地条件下没有排入的任务。可调整班组工时与出发地，或按现场条件重新安排。")
     if plan["window"] is not None:
         if plan.get("emergency"):
             st.caption("预计到达时间以现场确认后的出发时刻为起点。")
         else:
             st.caption(f"风前窗口约 {plan['window']} 分钟。各班组按这个窗口和自身可用工时中较短的一项排程。")
-    view = st.radio("结果视图", [OVERVIEW, WIND, TIMELINE, COMPARE, STATIONS, REVIEW, PHONE],
+    edit, evidence = st.columns(2)
+    origin = HISTORY if plan["historical"] else DESK
+    edit.button("修改推演条件" if plan["historical"] else "修改班组配置", on_click=set_screen, args=(origin,))
+    evidence.button("查看本轮证据", on_click=set_screen, args=(EVIDENCE,))
+    view = st.radio("任务单视图", [OVERVIEW, STATIONS, PHONE, COMPARE],
                     horizontal=True, key="result_view", label_visibility="collapsed")
-    if view == WIND:
-        show_wind_risk(plan)
-    elif view == TIMELINE:
-        show_timeline(plan, map_widget)
-    elif view == COMPARE:
+    if view == COMPARE:
         show_route_comparison(plan, blocked=bool(reason))
         show_dispatch_brief(plan)
     elif view == STATIONS:
-        show_stop_details(plan, catalog["filings"])
-    elif view == REVIEW:
-        show_backtest(plan, review_dataset(), catalog)
+        show_stop_details(plan)
     elif view == PHONE:
         show_phone_dispatch(plan)
     else:
-        show_dispatch_brief(plan)
         show_roster(plan, blocked=bool(reason))
+        with st.expander("计划覆盖率和工时"):
+            show_coverage(plan)
+            show_dispatch_brief(plan)
 
 
 @st.fragment(run_every="5s")
@@ -906,7 +1154,7 @@ def create_crew_link(plan, crew):
         st.session_state.crew_link_error = reason
         return
     try:
-        token = crew_exchange().create(crew_package(plan, crew))
+        token = crew_exchange().create(crew_package(plan, crew), st.session_state.workspace)
     except ValueError as error:
         st.session_state.crew_link_error = str(error)
     else:
@@ -948,12 +1196,13 @@ def show_phone_dispatch(plan):
         b.button("撤销此接单码", on_click=revoke_crew_link, args=(key,))
         st.caption(f"接单码仅对应此班组，有效期 {LINK_HOURS} 小时。持码者可查看任务和提交状态，请只发给对应班组。")
         show_synced_progress(token, crew)
-    st.caption("状态和照片数量在本实例内同步。照片原件由巡检员下载归档。应用重启后可用班组交接文件继续登记。")
+    st.caption("状态和照片随回执同步到调度工作区，在「复盘证据」查看。")
 
 
-def save_field(plan, road_id, road, crew, status, location, note, photos, keep_photos):
+def save_field(plan, road_id, road, crew, status, tree_id, location, note, photos, keep_photos, token=None):
     records = st.session_state.field_records.setdefault(plan["id"], {})
-    previous = records.get(road_id, {})
+    key = road_id, tree_id
+    previous = records.get(key, {})
     if len(photos) > 3:
         raise ValueError("每条回执最多保留 3 张照片。")
     assets = [] if photos or not keep_photos else previous.get("photos", [])
@@ -963,44 +1212,51 @@ def save_field(plan, road_id, road, crew, status, location, note, photos, keep_p
     existing = sum(len(data) for plan_records in st.session_state.field_records.values()
                    for old in plan_records.values() if old is not previous for _, data in old["photos"])
     if existing + sum(len(data) for _, data in assets) > 80 * 1024 * 1024:
-        raise ValueError("本次会话照片总量已达上限，请先下载归档，再开启新会话。")
-    timestamp = now_beijing().isoformat()
-    records[road_id] = {"road_id": road_id, "road": road, "crew": crew, "status": status,
-                        "location": location.strip(), "note": note.strip(), "time": timestamp, "photos": assets}
-    if not plan["historical"] and not plan.get("simulated"):
-        st.session_state.observations[road_id] = {"time": timestamp, "status": status,
-            "note": "；".join(filter(None, [location.strip(), note.strip()]))[:180]}
-    return records[road_id]
+        raise ValueError("当前会话照片已达上限。下载归档后可从新会话继续。")
+    timestamp = datetime.now(BEIJING).replace(tzinfo=None, microsecond=0).isoformat(timespec="seconds")
+    row = {"road_id": road_id, "road": road, "crew": crew, "status": status, "tree_id": tree_id,
+           "location": location.strip(), "note": note.strip(), "time": timestamp, "photos": assets}
+    scope = crew_exchange().report_owner(token, road_id) if token else st.session_state.workspace
+    skipped = False
+    if scope and not plan["historical"] and not plan.get("simulated") and not plan.get("offline"):
+        skipped = not ledger().store_field(scope, plan, row)
+    records[key] = row
+    return row, skipped
 
 
 def show_receipt_form(plan, crew, stop, token=None, remote_status=None):
     road_id, road = stop["id"], stop["road"]["map_name"]
     records = st.session_state.field_records.get(plan["id"], {})
-    saved = records.get(road_id, {})
+    saved = max((row for row in records.values() if row["road_id"] == road_id), key=lambda row: row["time"], default={})
     if saved:
         st.success(f"最近登记 · {saved['status']} · {saved['time'].replace('T', ' ')} · {len(saved['photos'])} 张照片")
-        for _, img in saved["photos"]:
-            st.image(img, width=230)
     elif remote_status:
         st.caption(f"本班组已回传 · {remote_status['status']} · {remote_status['time'].replace('T', ' ')}")
+    if warning := st.session_state.pop("receipt_storage_warning", None):
+        st.warning(warning)
     initial_status = saved.get("status") or (remote_status or {}).get("status") or "正常"
-    with st.form(f"feedback_{plan['id']}_{road_id}", clear_on_submit=False):
+    with st.form(f"feedback_{plan['id']}_{crew['id']}_{road_id}", clear_on_submit=False):
         status = st.radio("检查结论", RECENT_STATES, index=RECENT_STATES.index(initial_status), horizontal=True)
-        location = st.text_input("现场位置 / 树号（如有）", value=saved.get("location", ""), max_chars=150)
+        tree_id = st.text_input("树号（如有）", value=saved.get("tree_id", ""), max_chars=80)
+        location = st.text_input("现场位置", value=saved.get("location", ""), max_chars=150)
         note = st.text_area("现场说明", value=saved.get("note", ""), max_chars=1000,
                             placeholder="可登记异常部位、靠近的门牌和后续复查事项")
         photos = st.file_uploader("现场照片（最多 3 张，每张 4 MB）", type=["jpg", "jpeg", "png", "webp"],
-                                  accept_multiple_files=True)
-        keep = st.checkbox("未上传新照片时保留已登记照片", value=True) if saved.get("photos") else False
+                                  accept_multiple_files=True, max_upload_size=4)
+        keep = st.checkbox("更正同一棵树的记录时保留已有照片", value=True) if saved.get("photos") else False
         submitted = st.form_submit_button("保存并回传" if token else "保存现场回执", type="primary")
     if submitted:
         try:
-            saved = save_field(plan, road_id, road, crew["name"], status, location, note, photos or [], keep)
-        except ValueError as error:
-            st.error(str(error))
+            row, skipped = save_field(plan, road_id, road, crew["name"], status, tree_id.strip(), location, note,
+                                      photos or [], keep, token=token)
+        except (ValueError, sqlite3.Error) as error:
+            st.error(f"回执保存失败。{error}")
         else:
+            if skipped:
+                st.session_state.receipt_storage_warning = "工作区照片容量已满，文字回执已回传。请下载本机照片归档。"
             if token:
-                confirmed = crew_exchange().record(token, road_id, status, saved["time"], len(saved["photos"]))
+                count = 0 if skipped else len(row["photos"])
+                confirmed = crew_exchange().record(token, road_id, status, row["time"], count)
                 st.session_state.phone_receipt_message = confirmed
             st.rerun()
 
@@ -1008,18 +1264,90 @@ def show_receipt_form(plan, crew, stop, token=None, remote_status=None):
 def show_field_archive(plan):
     records = st.session_state.field_records.get(plan["id"], {})
     if records:
-        st.download_button("下载现场回执 ZIP（含照片）", data=field_archive(plan, records.values()),
+        st.download_button("下载本机回执备份（含照片）", data=partial(field_archive, plan, tuple(records.values())),
                            file_name=f"{plan['id']}-现场回执.zip", mime="application/zip", on_click="ignore")
-        st.dataframe([{"道路": item["road"], "班组": item["crew"], "状态": item["status"],
+        st.dataframe([{"道路": item["road"], "树号": item.get("tree_id") or "—", "状态": item["status"],
                        "照片": len(item["photos"]), "登记时间": item["time"].replace("T", " ")}
                       for item in records.values()], hide_index=True)
+
+
+@st.fragment(run_every="15s")
+def show_shared_evidence(plan):
+    workspace = st.session_state.workspace
+    records = [row for row in ledger().records(workspace) if row.get("source") == "现场回执"]
+    if not records:
+        st.info("现场人员回传后，结论、树号和照片会自动出现在这里。")
+        return
+    filters = ["全部已回传", "本轮任务"] if plan else ["全部已回传"]
+    query = st.radio("查看范围", filters, horizontal=True, key="evidence_receipt_scope")
+    current = [row for row in records if not plan or query == filters[0] or row["plan"] == plan["id"]]
+    if not current:
+        st.info("本轮任务暂无已同步的正式回执。")
+        return
+    st.dataframe([{"道路": row["road"], "树号": row.get("tree_id") or "—", "班组": row["crew"], "状态": row["status"],
+                   "时间": row["time"].replace("T", " "), "照片": row.get("photo_count", 0)} for row in current],
+                 hide_index=True, width="stretch")
+    options = {row["id"]: row for row in current}
+    selected = st.selectbox("打开现场证据", list(options), index=None, placeholder="选择一条回执",
+                            format_func=lambda key: f"{options[key]['road']} · {options[key]['status']} · {options[key]['time'][5:16].replace('T', ' ')}")
+    if selected:
+        row = options[selected]
+        st.write(" · ".join(filter(None, [row.get("location"), row.get("note")])) or "已记录检查结论。")
+        for _, image in ledger().images(workspace, selected):
+            st.image(image, width=260)
+    if plan and query == "本轮任务":
+        def export_evidence():
+            rows = [{**row, "photos": ledger().images(workspace, row["id"])} for row in current]
+            return field_archive(plan, rows)
+
+        st.download_button("下载本轮证据备份", data=export_evidence, file_name=f"{plan['id']}-复盘证据.zip",
+                           mime="application/zip", on_click="ignore")
+
+
+def show_evidence_page(plan, catalog):
+    st.title("复盘证据")
+    st.caption("查派单依据、现场回执和历史检验。已同步的正式回执会自动进入下一轮排序。")
+    choice = st.radio("证据类型", [VIEW_BASIS, VIEW_FIELD, VIEW_REVIEW], horizontal=True, key="evidence_view",
+                      label_visibility="collapsed")
+    if choice == VIEW_FIELD:
+        show_shared_evidence(plan)
+        if plan and (plan["historical"] or plan.get("simulated")):
+            st.caption("本轮演练证据单独保留在当前会话。")
+            show_field_archive(plan)
+        st.caption("共享实例保留照片。本机浏览器另存近期文字证据，建议在复盘时导出照片备份。")
+    elif not plan:
+        st.info("先运行一次实时筛查或历史推演，这里会显示本轮的判断依据。")
+        st.button("去监测预警", on_click=set_screen, args=(HOME,))
+    elif choice == VIEW_REVIEW:
+        if "resource_comparison" in plan:
+            st.subheader("历史调度资源对照")
+            st.caption("在同一预警、同一优先序列下，比对标准案例和所选班组。")
+            rows = []
+            for name, crews in [("两组各 180 分钟", plan["resource_comparison"]), ("所选班组", plan["crews"])]:
+                stats = coverage(plan["ranked"], crews)
+                rows.append({"配置": name, "已排路段": stats["count"], "优先任务已排": stats["primary_covered"],
+                             "工时占用": f"{stats['used']} / {stats['available']} 分钟"})
+            st.dataframe(rows, hide_index=True)
+        show_backtest(plan, review_dataset(), catalog)
+    else:
+        basis = st.radio("派单依据视图", [WIND, TIMELINE], horizontal=True, key="evidence_basis")
+        if basis == TIMELINE:
+            show_timeline(plan, map_widget)
+        else:
+            show_wind_risk(plan)
+            candidates = {row["id"]: row for row in plan["ranked"][:100]}
+            if candidates:
+                chosen = st.selectbox("核对道路的具体证据", list(candidates),
+                                      format_func=lambda key: candidates[key]["road"]["map_name"],
+                                      key=f"road_evidence_{plan['id']}")
+                show_stop_evidence(candidates[chosen], catalog["filings"])
 
 
 def show_mobile(token, segments):
     st.title("班组现场任务")
     message = st.session_state.pop("phone_receipt_message", None)
     if message is True:
-        st.success("已回传至调度台。照片原件可在本页下载归档。")
+        st.success("已回传至调度台的复盘证据页。")
     elif message is False:
         st.warning("回执已在当前会话保存，接单码已失效，无法同步状态。")
     entry = crew_exchange().read(token)
@@ -1035,6 +1363,12 @@ def show_mobile(token, segments):
     st.session_state.mobile_opened = {"token": token, "plan": plan}
     crew = plan["crews"][0]
     st.caption(f"{crew_label(crew)} · 已回传 {len(progress)} / {len(crew['stops'])} 段")
+    if crew.get("start"):
+        with st.expander("展开本班组路线图", expanded=True):
+            route = route_for(crew, plan["return_to_base"])
+            map_widget(key=f"phone_route_{plan['id']}", data={"readonly": True, "selected": crew["start"],
+                       "route": route, "numbered": True, "segments": [item["road"]["geometry"] for item in crew["stops"]]})
+            st.caption("按图中站号访问。打开该站地图可继续导航。")
     if plan.get("simulated") or plan["historical"]:
         st.info("当前任务用于演练。")
     elif plan.get("emergency"):
@@ -1064,12 +1398,12 @@ def show_mobile(token, segments):
 
 def show_field(plan, segments):
     st.title("现场回执")
-    st.caption("先选路段，再登记结论和照片。归档 ZIP 中有可浏览的回执、表格和原始照片，离开前可下载留档。")
+    st.caption("先选路段，再登记结论和照片。正式回执自动进入「复盘证据」，参与后续预警排序。")
     with st.expander("在另一台设备打开班组任务", expanded=not plan):
         package = st.file_uploader("上传调度员发送的班组交接 JSON", type=["json"], key="crew_package")
         if st.button("打开班组任务", disabled=not package):
             try:
-                st.session_state.field_plan = parse_crew_package(package.getvalue(), segments)
+                st.session_state.field_plan = {**parse_crew_package(package.getvalue(), segments), "offline": True}
             except (ValueError, KeyError, TypeError, AttributeError):
                 st.error("无法读取班组交接文件，请使用任务单旁下载的 JSON。")
     imported = st.session_state.get("field_plan")
@@ -1082,6 +1416,8 @@ def show_field(plan, segments):
         return
     if plan["historical"] or plan.get("simulated"):
         st.info("这份计划用于演练，登记内容随本轮回执导出。")
+    elif plan.get("offline"):
+        st.info("已打开离线交接文件。请用调度员提供的手机接单码回传到共享工作区。")
     elif plan.get("emergency"):
         st.warning(f"应急响应 · {EMERGENCY_NOTE}")
     teams = {crew["id"]: crew for crew in plan["crews"] if crew["stops"]}
@@ -1103,17 +1439,28 @@ map_widget = st.components.v2.component(
     "fengtai_field_map",
     html='<div class="fengtai-map-frame" aria-label="巡检地图"></div><p class="fengtai-map-status" role="status">正在加载地图…</p>',
     css=(ROOT / "static/leaflet/leaflet.css").read_text(encoding="utf-8") + "\n" +
-        ".fengtai-map-frame{height:clamp(310px,45vw,480px);border:1px solid #b7cdca;border-radius:8px;overflow:hidden;background:#dae9e6}"
-        ".fengtai-departure-map{width:100%;height:100%;background:#dae9e6;position:relative;z-index:0}"
+        ".fengtai-map-frame{height:clamp(310px,45vw,480px);border:1px solid #bfaf91;border-radius:8px;overflow:hidden;background:#f2eddf}"
+        ".fengtai-departure-map{width:100%;height:100%;background:#f2eddf;position:relative;z-index:0}"
         ".fengtai-map-pick,.fengtai-map-pick .leaflet-interactive{cursor:crosshair}"
         ".fengtai-map-status{margin:.4rem 0;font-size:.85rem;color:#475e51}",
     js=(ROOT / "static/leaflet/leaflet.js").read_text(encoding="utf-8") + "\n" +
        (ROOT / "map_picker.js").read_text(encoding="utf-8"), isolate_styles=False,
 )
 
-for state_key, default in [("locations", {}), ("observations", {}), ("field_records", {}), ("base_time", now_beijing())]:
+
+device_widget = st.components.v2.component(
+    "fengtai_patrol_notifications",
+    html='<div class="patrol-notice"><button class="patrol-notice-button" type="button">启用桌面通知</button>'
+         '<span class="patrol-notice-status" role="status" aria-live="polite"></span></div>',
+    js=(ROOT / "device_bridge.js").read_text(encoding="utf-8"), isolate_styles=False,
+)
+
+for state_key, default in [("locations", {}), ("field_records", {}), ("base_time", now_beijing()),
+                           ("active_screen", HOME), ("nav_trail", [])]:
     if state_key not in st.session_state:
         st.session_state[state_key] = default
+if "workspace" not in st.session_state:
+    st.session_state.workspace = token_urlsafe(24)
 if "dispatch_access" not in st.session_state:
     st.session_state.dispatch_access = {"current": st.session_state.get("plan"), "failed": False}
 if "dispatch_inputs" not in st.session_state:
@@ -1123,35 +1470,53 @@ if "crew_links" not in st.session_state:
 for key in list(st.session_state):
     if key.startswith("cfg_"):
         st.session_state.dispatch_inputs[key] = st.session_state[key]
-if screen := st.session_state.pop("screen_next", None):
-    st.session_state.screen = screen
-    st.session_state.result_view = st.session_state.pop("result_view_next", None) or OVERVIEW
-    st.session_state.result_crew = "team_1"
-for key, value in st.session_state.pop("next_settings", {}).items():
-    st.session_state.pop(key, None)
-    st.session_state.dispatch_inputs[key] = value
-for key in ("result_view", "result_crew"):
-    if key in st.session_state:
-        st.session_state[key] = st.session_state[key]
 
 catalog, ranking, tree_features, places = datasets()
 st.html(ROOT / "style.css")
 if shared_token := st.query_params.get("crew"):
     show_mobile(shared_token, catalog["segments"])
     st.stop()
-view = st.radio("工作区", [HOME, DESK, RESULT, FIELD], horizontal=True, key="screen", label_visibility="collapsed")
+
+if "profile_loaded" not in st.session_state:
+    st.session_state.profile_loaded = True
+    apply_profile(operator_profile(places))
+restore_workspace(catalog["segments"], places)
+if screen := st.session_state.pop("screen_next", None):
+    set_screen(screen)
+    if screen == RESULT:
+        st.session_state.result_view = st.session_state.pop("result_view_next", None) or OVERVIEW
+        st.session_state.result_crew = "team_1"
+for key, next_key in (("evidence_view", "evidence_next"), ("evidence_basis", "basis_next")):
+    if next_key in st.session_state:
+        st.session_state[key] = st.session_state.pop(next_key)
+for key, value in st.session_state.pop("next_settings", {}).items():
+    st.session_state.pop(key, None)
+    st.session_state.dispatch_inputs[key] = value
+for key in ("result_view", "result_crew", "evidence_view", "evidence_basis"):
+    if key in st.session_state:
+        st.session_state[key] = st.session_state[key]
+
+view = st.radio("工作区", SCREENS, horizontal=True, key="screen", label_visibility="collapsed",
+                on_change=lambda: remember_screen(st.session_state.screen))
+if st.session_state.nav_trail:
+    st.button(f"← 返回{st.session_state.nav_trail[-1]}", on_click=go_back, key="previous_screen")
 plan = st.session_state.get("plan")
 if view == HOME:
-    show_home(catalog, ranking, tree_features, places)
-elif view == DESK:
-    dispatch_board(catalog, ranking, tree_features, places)
-elif view == FIELD:
-    show_field(plan, catalog["segments"])
-elif not plan:
-    st.title("班组任务单")
-    st.info("生成巡检计划后，这里会显示班组任务单及路线。")
-    st.button("去安排巡检", on_click=set_screen, args=(DESK,), type="primary")
-    if st.button("一键运行历史案例"):
-        load_history_case(catalog, ranking, tree_features, places)
+    show_home()
+    watch_panel(catalog, ranking, tree_features, places, expanded=True)
 else:
-    show_result(plan, catalog)
+    watch_panel(catalog, ranking, tree_features, places)
+    if view == DESK:
+        dispatch_board(catalog, ranking, tree_features, places)
+    elif view == FIELD:
+        show_field(plan, catalog["segments"])
+    elif view == HISTORY:
+        show_history_page(catalog, ranking, tree_features, places)
+    elif view == EVIDENCE:
+        show_evidence_page(plan, catalog)
+    elif not plan:
+        st.title("班组任务单")
+        st.info("生成巡检计划后，这里会显示各班组的路线和检查清单。")
+        st.button("去安排巡检", on_click=set_screen, args=(DESK,), type="primary")
+    else:
+        show_result(plan)

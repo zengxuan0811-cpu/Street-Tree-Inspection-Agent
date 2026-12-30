@@ -105,7 +105,9 @@ def crew_sheet(plan, crew):
 
 def crew_package(plan, crew):
     stops = [{"id": item["id"], "checks": item["checks"]} for item in crew["stops"]]
+    start = {key: crew["start"][key] for key in ("name", "lat", "lng")} if crew.get("start") else None
     return json.dumps({"version": 1, "plan": plan["id"], "historical": plan["historical"],
+                       "start": start, "return_to_base": bool(plan.get("return_to_base")),
                        "simulated": bool(plan.get("simulated")), "emergency": bool(plan.get("emergency")),
                        "crew": {"id": crew["id"], "name": crew["name"], "stops": stops}},
                       ensure_ascii=False, indent=2)
@@ -131,15 +133,23 @@ def parse_crew_package(data, segments):
         if not isinstance(checks, list) or any(not isinstance(check, str) for check in checks):
             raise ValueError("无效的检查事项。")
         stops.append({"id": key, "road": segments[key], "checks": checks[:20]})
+    crew = {"id": source["id"], "name": str(source["name"])[:100], "stops": stops}
+    start = package.get("start")
+    if start:
+        lat, lng = start["lat"], start["lng"]
+        if not (isinstance(lat, (int, float)) and -90 <= lat <= 90
+                and isinstance(lng, (int, float)) and -180 <= lng <= 180):
+            raise ValueError("无效的出发地。")
+        crew["start"] = {"name": str(start["name"])[:150], "lat": lat, "lng": lng}
     return {"id": package["plan"], "historical": package["historical"], "simulated": package.get("simulated") is True,
-            "emergency": package.get("emergency") is True,
-            "crews": [{"id": source["id"], "name": str(source["name"])[:100], "stops": stops}]}
+            "emergency": package.get("emergency") is True, "return_to_base": package.get("return_to_base") is True,
+            "crews": [crew]}
 
 
 def field_archive(plan, entries):
     table = io.StringIO()
     writer = csv.writer(table)
-    writer.writerow(["路段ID", "道路", "班组", "状态", "记录时间", "位置", "备注", "照片"])
+    writer.writerow(["路段ID", "道路", "树号", "班组", "状态", "记录时间", "位置", "备注", "照片"])
     output = io.BytesIO()
     records = []
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
@@ -150,7 +160,7 @@ def field_archive(plan, entries):
                 archive.writestr(path, contents)
                 photos.append(path)
             records.append({**row, "photos": photos})
-            fields = [row["road_id"], row["road"], row["crew"], row["status"], row["time"],
+            fields = [row["road_id"], row["road"], row.get("tree_id", ""), row["crew"], row["status"], row["time"],
                       row["location"], row["note"], "、".join(photos)]
             writer.writerow(["'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value for value in fields])
         archive.writestr("现场回执.csv", table.getvalue().encode("utf-8-sig"))

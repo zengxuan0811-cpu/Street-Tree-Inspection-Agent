@@ -117,9 +117,17 @@ def score_road(road_id, road, refs, filings, tree, field, gust, level, density):
             checks.append("核对历史处置点，记录树干裂口、根颈和树冠的可见异常。")
         score += 21 + 9 * log1p(len(refs))
     if field and field["status"] in RECENT_STATES[1:]:
-        add_evidence("现场回执", f"现场反馈 · {field['status']} · {field['time'][:16].replace('T', ' ')}",
-                     "先复核上次登记的点位及问题。")
-        if field.get("note"):
+        trees = field.get("tree_ids", [])
+        source = field.get("source", "现场回执")
+        detail = f"{'树号 ' + '、'.join(trees[:5]) + ' · ' if trees else ''}{field['status']} · {field['time'][:16].replace('T', ' ')}"
+        add_evidence("历史巡检" if source == "导入台账" else "现场回执", detail,
+                     "先复核登记的树号、点位及问题。")
+        if field.get("tree_checks"):
+            for item in reversed(field["tree_checks"]):
+                label = f"树号 {item['tree_id']}" if item["tree_id"] else "登记点位"
+                context = " · ".join(x for x in (item.get("location"), item.get("note")) if x)
+                checks.insert(0, f"复核{label}" + (f"（{context[:130]}）" if context else "。"))
+        elif field.get("note"):
             checks.insert(0, f"复核上次登记位置及问题：{field['note'][:180]}")
         else:
             checks.insert(0, "优先复查上次登记的位置，拍摄全景和对应隐患细节。")
