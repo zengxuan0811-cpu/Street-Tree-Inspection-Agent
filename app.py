@@ -481,7 +481,7 @@ def plan_from_forecast(catalog, ranking, trees, profile, snapshot, demo=False):
 
 
 def show_watch_map(snapshot, overlay=None):
-    st.caption("朱红线为达标格点覆盖路段，灰色点未达标，琥珀色点为缺测。底图和导入图层可独立切换。")
+    st.caption("砖红线为达标格点覆盖路段，青绿色点未达标，琥珀色点为缺测。底图和导入图层可独立切换。")
     cells, impact = map_overview(snapshot, town_roads()) if snapshot else ([], None)
     map_widget(key="watch_area_map", data={"selected": {"lat": 39.841, "lng": 116.256, "zoom": 11},
                "readonly": True, "inspect": True, "forecast": cells, "impact": impact, "imported": overlay})
@@ -846,18 +846,18 @@ def show_wind_chart(cells, trigger):
     x_axis = {"field": "时段结束", "type": "ordinal", "sort": labels,
               "axis": {"values": labels[::max(1, len(labels) // 6)], "labelAngle": 0, "title": "北京时间 · 小时结束"}}
     y_axis = {"field": "最高阵风", "type": "quantitative", "title": "阵风（m/s）"}
-    spec = {"height": 250, "background": "#223229", "padding": 12,
-            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#f3ead3", "titleColor": "#f3ead3",
-                       "domainColor": "#858870", "tickColor": "#858870", "gridColor": "#4c5949"}}, "layer": [
-        {"mark": {"type": "area", "color": "#d4af6c", "opacity": .33},
+    spec = {"height": 250, "background": "#18363c", "padding": 12,
+            "config": {"view": {"stroke": None}, "axis": {"labelColor": "#d8ebe6", "titleColor": "#d8ebe6",
+                       "domainColor": "#628179", "tickColor": "#628179", "gridColor": "#365951"}}, "layer": [
+        {"mark": {"type": "area", "color": "#66b8a2", "opacity": .33},
          "encoding": {"x": x_axis, "y": y_axis, "y2": {"field": "最低阵风"}}},
-        {"mark": {"type": "line", "color": "#ffda94", "point": True},
+        {"mark": {"type": "line", "color": "#9cede0", "point": True},
          "encoding": {"x": x_axis, "y": y_axis, "tooltip": tooltips}},
-        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#f39d75", "strokeDash": [6, 5]},
+        {"data": {"values": [{"触发值": trigger}]}, "mark": {"type": "rule", "color": "#efb379", "strokeDash": [6, 5]},
          "encoding": {"y": {"field": "触发值", "type": "quantitative"}}},
     ]}
     st.vega_lite_chart(rows, spec, width="stretch", theme=None)
-    st.caption(f"浅金色线为当小时格点最高阵风，色带为有数据格点的高低范围，朱红色虚线为 {trigger:g} m/s 触发值。")
+    st.caption(f"青色线为当小时格点最高阵风，色带为有数据格点的高低范围，琥珀色虚线为 {trigger:g} m/s 触发值。")
 
 
 def show_wind_risk(plan):
@@ -1442,8 +1442,8 @@ map_widget = st.components.v2.component(
     "fengtai_field_map",
     html='<div class="fengtai-map-frame" aria-label="巡检地图"></div><p class="fengtai-map-status" role="status">正在加载地图…</p>',
     css=(ROOT / "static/leaflet/leaflet.css").read_text(encoding="utf-8") + "\n" +
-        ".fengtai-map-frame{height:clamp(310px,45vw,480px);border:1px solid #bfaf91;border-radius:8px;overflow:hidden;background:#f2eddf}"
-        ".fengtai-departure-map{width:100%;height:100%;background:#f2eddf;position:relative;z-index:0}"
+        ".fengtai-map-frame{height:clamp(310px,45vw,480px);border:1px solid #b7cdca;border-radius:8px;overflow:hidden;background:#dae9e6}"
+        ".fengtai-departure-map{width:100%;height:100%;background:#dae9e6;position:relative;z-index:0}"
         ".fengtai-map-pick,.fengtai-map-pick .leaflet-interactive{cursor:crosshair}"
         ".fengtai-map-status{margin:.4rem 0;font-size:.85rem;color:#475e51}",
     js=(ROOT / "static/leaflet/leaflet.js").read_text(encoding="utf-8") + "\n" +

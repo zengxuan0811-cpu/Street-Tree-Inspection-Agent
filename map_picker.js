@@ -90,7 +90,7 @@ export default function ({ parentElement, data, setStateValue }) {
       if (disposed) return;
       leaflet.geoJSON(roads, {
         interactive: false,
-        style: { color: "#6d786d", weight: 1.25, opacity: .57 },
+        style: { color: "#547d7c", weight: 1.25, opacity: .57 },
       }).addTo(local);
     }).catch(() => {
       if (!disposed && map.hasLayer(vector)) raster.addTo(map);
@@ -118,18 +118,18 @@ export default function ({ parentElement, data, setStateValue }) {
 
     if (data.readonly) {
       const feature = leaflet.featureGroup().addTo(map);
-      const tones = { active: "#b13a15", quiet: "#69706b", missing: "#a46f1d" };
+      const tones = { active: "#ae4b2e", quiet: "#397b70", missing: "#9a6f2a" };
       if (data.impact?.coordinates?.length) {
         const impact = leaflet.geoJSON(data.impact, {
-          interactive: false, style: { color: "#b73714", weight: 3.3, opacity: .86 },
+          interactive: false, style: { color: "#a64c34", weight: 3.3, opacity: .86 },
         }).addTo(map);
         layers.addOverlay(impact, "达标路段");
       }
       if (data.imported) {
         const added = leaflet.geoJSON(data.imported, {
-          style: { color: "#294f83", fillOpacity: .13, weight: 2.6, opacity: .9 },
+          style: { color: "#4e7a9d", fillOpacity: .13, weight: 2.6, opacity: .9 },
           pointToLayer: (_, point) => leaflet.circleMarker(point, {
-            radius: 6, weight: 2, color: "#fff", fillColor: "#294f83", fillOpacity: .95,
+            radius: 6, weight: 2, color: "#fff", fillColor: "#4e7a9d", fillOpacity: .95,
           }),
           onEachFeature: (record, layer) => layer.bindTooltip(textLabel(record.properties.name)),
         }).addTo(map);
@@ -205,7 +205,7 @@ export default function ({ parentElement, data, setStateValue }) {
       else if (data.inspect) message.textContent = data.imported
         ? "点击气象点查看预报，或用左侧「导入」定位叠加图层。"
         : "点击气象格点查看位置、峰值阵风和关联路段。";
-      else message.textContent = data.forecast?.length ? "朱红为预计达标，灰绿为未见达标，琥珀色为预报不完整。"
+      else message.textContent = data.forecast?.length ? "砖红为预计达标，青绿为未见达标，黄褐色为预报不完整。"
         : "实线为目标路段，虚线为班组访问顺序。";
     } else {
       if (selected) mark(selected.lat, selected.lng);
