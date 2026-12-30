@@ -573,7 +573,10 @@ def watch_panel(catalog, ranking, trees, places, expanded=False):
     if expanded:
         if snapshot:
             lead = snapshot["lead"]
-            lead_label = "—" if lead is None else "已开始" if lead <= 0 else f"{max(1, round(lead)):,} 分钟"
+            minutes = max(1, round(lead)) if lead is not None else 0
+            lead_label = "—" if lead is None else "已开始" if lead <= 0 else (
+                f"{minutes // 60} 小时 {minutes % 60:02d} 分" if minutes >= 60 else f"{minutes} 分钟"
+            )
             columns = st.columns(3)
             columns[0].metric("距离首个达标小时", lead_label)
             columns[1].metric("覆盖路段", f"{len(snapshot['affected']):,}")

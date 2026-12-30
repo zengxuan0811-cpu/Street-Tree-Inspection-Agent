@@ -65,8 +65,9 @@ export default function ({ parentElement, data, setStateValue }) {
 
   try {
     const center = selected ? [selected.lat, selected.lng] : [39.855, 116.277];
-    map = leaflet.map(root, { preferCanvas: true, zoomSnap: 0.5, scrollWheelZoom: false })
+    map = leaflet.map(root, { preferCanvas: true, zoomSnap: 0.5, scrollWheelZoom: false, zoomControl: false })
       .setView(center, selected?.zoom ?? (selected ? 15 : 12));
+    leaflet.control.zoom({ zoomInTitle: "放大地图", zoomOutTitle: "缩小地图" }).addTo(map);
     map.attributionControl.setPrefix(false);
     map.attributionControl.addAttribution('<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>');
     root.classList.toggle("fengtai-map-pick", !data.readonly);
@@ -78,6 +79,9 @@ export default function ({ parentElement, data, setStateValue }) {
     const layers = leaflet.control.layers(
       { "丰台路网": vector, "OpenStreetMap 街道": raster }, {}, { position: "topright" }
     ).addTo(map);
+    const layerToggle = layers.getContainer().querySelector(".leaflet-control-layers-toggle");
+    layerToggle.title = "切换底图和图层";
+    layerToggle.setAttribute("aria-label", "切换底图和图层");
     leaflet.control.scale({ imperial: false, position: "bottomleft" }).addTo(map);
     if (data.inspect) vector.addTo(map);
     else raster.addTo(map);
